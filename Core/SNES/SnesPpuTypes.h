@@ -38,6 +38,7 @@ struct SpriteInfo {
   bool VerticalMirror; // ← flag & 0x80 de l'OAM
   // Pointeur ultra-léger vers l'image en RAM (nullptr par défaut)
   SnesHdPackTileInfo *HdTile = nullptr;
+  uint64_t HdHash = 0; // hash memoire de la tile, meme sans <tile> dans le pack (diorama : Sprite2Obj)
   // HD PACK : index OAM du sprite dont la tile est en cours de fetch.
   // Fige dans FetchSpriteAttributes : Index est deja ecrase par FetchSpritePosition
   // (sprite suivant) avant le 2e cycle de FetchSpriteTile de la derniere colonne.

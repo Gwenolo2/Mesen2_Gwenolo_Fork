@@ -1120,6 +1120,39 @@ unsigned int HdGpuCore::WallTexture(const uint32_t* pix, uint32_t w, uint32_t h)
 }
 
 // Fond <background> du diorama : texture du PNG (sans mipmaps), repetee selon tileX / tileY. Renvoie 0 si pas de donnees.
+// Fenetre torique d'un fond (doc 59) : texture creee a la taille de la fenetre ; upload = ecrit les rectangles de l'image (une fois par
+// image, avant le dessin), sinon lie seulement la texture. Repetition en x et y : le shader lit le pixel du PNG modulo la taille.
+unsigned int HdGpuCore::RingTexture(const HdDioramaBgPlane& bp, bool upload)
+{
+	if(!bp.RingKey || bp.RingW == 0 || bp.RingH == 0) return 0;
+	RingTex* found = nullptr;
+	for(RingTex& e : _ringTex) { if(e.Key == bp.RingKey) { found = &e; break; } }
+	if(!found) {
+		if(_ringTex.size() >= 16) { for(RingTex& e : _ringTex) G.DeleteTextures(1, &e.Tex); _ringTex.clear(); }
+		RingTex e = { bp.RingKey, 0, 0, 0 };
+		G.GenTextures(1, &e.Tex);
+		_ringTex.push_back(e);
+		found = &_ringTex.back();
+	}
+	G.BindTexture(GL_TEXTURE_2D, found->Tex);
+	if(found->W != bp.RingW || found->H != bp.RingH) {
+		G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		G.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)bp.RingW, (GLsizei)bp.RingH, 0, GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
+		found->W = bp.RingW; found->H = bp.RingH;
+	}
+	if(upload) {
+		G.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		for(int u = 0; u < bp.UpdN && u < 16; u++) {
+			const HdDioramaBgPlane::RingUpd& r = bp.Upd[u];
+			if(!r.Pix || r.W == 0 || r.H == 0 || r.X + r.W > bp.RingW || r.Y + r.H > bp.RingH) continue;
+			G.TexSubImage2D(GL_TEXTURE_2D, 0, (GLint)r.X, (GLint)r.Y, (GLsizei)r.W, (GLsizei)r.H, GL_BGRA, GL_UNSIGNED_BYTE, r.Pix);
+		}
+	}
+	G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	return found->Tex;
+}
+
 unsigned int HdGpuCore::BgTexture(const uint32_t* pix, uint32_t w, uint32_t h, bool tileX, bool tileY)
 {
 	if(!pix || w == 0 || h == 0) return 0;
@@ -1753,6 +1786,15 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 			slices[sliceCount++] = { layerZ + depth, layer, invN, depth };
 		}
 	}
+	{ // fenetres toriques des fonds (doc 59) : rectangles de l'image ecrits une fois, sur une unite libre (les couches restent liees)
+		bool anyRing = false;
+		for(int bi = 0; bi < sc.BgCount && bi < 8; bi++) {
+			if(!sc.Bg[bi].RingKey || sc.Bg[bi].UpdN <= 0) continue;
+			if(!anyRing) { G.ActiveTexture(GL_TEXTURE0 + 15); anyRing = true; }
+			RingTexture(sc.Bg[bi], true);
+		}
+		if(anyRing) G.ActiveTexture(GL_TEXTURE0);
+	}
 	for(int bi = 0; bi < sc.BgCount && bi < 8; bi++) { // fonds dessines par le GPU : juste devant la face avant de L0, ou a la profondeur de leur groupe
 		slices[sliceCount++] = { sc.Bg[bi].HasZ ? sc.Bg[bi].Z - 0.001f * (float)(bi + 1) : sc.PlaneZ[0] - 0.001f * (float)(bi + 1), 300 + bi, 1.0f, 0.0f };
 	}
@@ -2107,12 +2149,13 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 			}
 			if(isBg) {
 				const HdDioramaBgPlane& bp = sc.Bg[s.Layer - 300];
-				G.BindTexture(GL_TEXTURE_2D, BgTexture(bp.Pix, bp.W, bp.H, bp.TileX, bp.TileY));
+				if(bp.RingKey) G.BindTexture(GL_TEXTURE_2D, RingTexture(bp, false)); // fenetre torique : PNG lu modulo la taille
+				else G.BindTexture(GL_TEXTURE_2D, BgTexture(bp.Pix, bp.W, bp.H, bp.TileX, bp.TileY));
 				const float fx = sc.BgMargin / sc.W, fy = sc.BgMargin / sc.H;
 				G.Uniform4f(locR, -fx, -fy, 1.0f + 2.0f * fx, 1.0f + 2.0f * fy);
 				G.Uniform1i(locExt, 0);
 				G.Uniform4f(locBgP, bp.OffX, bp.OffY, sc.BgYStart, bp.Bright);
-				G.Uniform2f(locBgTile, bp.TileX ? 1.0f : 0.0f, bp.TileY ? 1.0f : 0.0f);
+				G.Uniform2f(locBgTile, (bp.TileX || bp.RingKey) ? 1.0f : 0.0f, (bp.TileY || bp.RingKey) ? 1.0f : 0.0f);
 				G.Uniform1i(U("uFlat"), bp.Flat ? 1 : 0); G.Uniform1f(U("uIncC"), bp.InclC); G.Uniform1f(U("uIncS"), bp.InclS); // doc 53
 			}
 			boundLayer = s.Layer;

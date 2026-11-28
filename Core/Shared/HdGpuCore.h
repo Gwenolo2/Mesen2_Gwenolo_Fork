@@ -185,6 +185,12 @@ struct HdDioramaBgPlane
 	bool Flat = false; float InclC = 1.0f, InclS = 0.0f; // doc 53 : fond a plat (topDown) et cos / sin de son inclinaison
 	HdDioramaColorTex Ct[4]; int CtN = 0;                  // <2DTexture> : remplacements de couleur
 	bool HasZ = false; float Z = 0.0f;                     // fond d'un groupe <DioramaDepth> : plan a la profondeur du groupe (sinon devant L0)
+	// Fenetre torique (SNES, doc 59 : PNG plus grand qu'une texture GPU, ex. 16384 x 18928) : RingKey non nul -> la texture
+	// (RingW x RingH) garde le morceau du PNG autour de la vue, texel = pixel HD du PNG modulo la taille (repetition GPU) ;
+	// Pix / W / H ne sont pas lus. Upd : rectangles a ecrire a cette image (coordonnees de la texture, pixels premultiplies contigus).
+	const void* RingKey = nullptr; uint32_t RingW = 0, RingH = 0;
+	struct RingUpd { uint32_t X = 0, Y = 0, W = 0, H = 0; const uint32_t* Pix = nullptr; };
+	RingUpd Upd[16]; int UpdN = 0;
 };
 
 struct HdDioramaScene
@@ -354,6 +360,10 @@ private:
 	struct BgTex { const uint32_t* Pix; uint32_t W, H, Sig; unsigned int Tex; };
 	std::vector<BgTex> _bgTex;
 	unsigned int BgTexture(const uint32_t* pix, uint32_t w, uint32_t h, bool tileX, bool tileY);
+	// fenetres toriques des fonds (HdDioramaBgPlane::RingKey) : une texture par cle, jamais videe par le cache des fonds
+	struct RingTex { const void* Key; uint32_t W, H; unsigned int Tex; };
+	std::vector<RingTex> _ringTex;
+	unsigned int RingTexture(const HdDioramaBgPlane& bp, bool upload);
 	unsigned int WallTexture(const uint32_t* pix, uint32_t w, uint32_t h);
 	uint32_t _layerW = 0, _layerH = 0;
 	HdGpuTimes _times;

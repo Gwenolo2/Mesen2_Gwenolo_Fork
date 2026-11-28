@@ -734,6 +734,7 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t &hClock) {
       memcpy(_spritePalette, _spritePaletteCopy, sizeof(_spritePalette));
       memcpy(_spriteColors, _spriteColorsCopy, sizeof(_spriteColors));
       memcpy(_hdSpriteBuffer, _hdSpriteBufferCopy, sizeof(_hdSpriteBuffer));
+      memcpy(_hdSprHash, _hdSprHashCopy, sizeof(_hdSprHash));
       memcpy(_hdSpriteBufferBehind, _hdSpriteBufferCopyBehind, sizeof(_hdSpriteBufferBehind));
 
       memset(_spriteIndexes, 0xFF, sizeof(_spriteIndexes));
@@ -949,6 +950,7 @@ void SnesPpu::FetchSpriteData() {
   if (_fetchSpriteStart == 0) {
     memset(_spritePriorityCopy, 0xFF, sizeof(_spritePriorityCopy));
     memset(_hdSpriteBufferCopy, 0, sizeof(_hdSpriteBufferCopy));
+    memset(_hdSprHashCopy, 0, sizeof(_hdSprHashCopy));
     memset(_hdSpriteBufferCopyBehind, 0, sizeof(_hdSpriteBufferCopyBehind));
 
     _spriteTileCount = 0;
@@ -1110,6 +1112,7 @@ void SnesPpu::FetchSpriteAttributes(uint16_t oamAddress)
 
 	// --- HD PACK LOADER ---
 	_currentSprite.HdTile = nullptr;
+	_currentSprite.HdHash = 0;
 
 	if(SnesHdPackLoader::ActivePack != nullptr) {
 		uint8_t tileBuffer[32];
@@ -1124,6 +1127,7 @@ void SnesPpu::FetchSpriteAttributes(uint16_t oamAddress)
 			hash = (hash * 31) + tileBuffer[i];
 		}
 
+		_currentSprite.HdHash = hash; // diorama SNES (Sprite2Obj) : sprite reconnu meme sans <tile> dans le pack
 		_currentSprite.HdTile = SnesHdPackLoader::GetHdTile(
 			hash, _currentSprite.Palette + 8, SnesBpp::Bpp4, false,
 			true,
@@ -1299,6 +1303,7 @@ void SnesPpu::FetchSpriteTile(bool secondCycle) {
             _currentSprite.HdTile, xOffset, _currentSprite.TileY,
             _currentSprite.HorizontalMirror, _currentSprite.VerticalMirror};
         // Propagation du vrai index OAM (0=priorité la plus haute) pour le tri dans le filtre HD
+        _hdSprHashCopy[targetX] = _currentSprite.HdHash;
         _hdSpriteBufferCopy[targetX].OamIndex = _currentSprite.FetchOamIndex;
         _hdSpriteBufferCopy[targetX].IsSprite = true;
         _hdSpriteBufferCopy[targetX].SnesPriorityLevel = _currentSprite.Priority;
@@ -1316,6 +1321,7 @@ void SnesPpu::FetchSpriteTile(bool secondCycle) {
             _currentSprite.HdTile, xOffset, _currentSprite.TileY,
             _currentSprite.HorizontalMirror, _currentSprite.VerticalMirror};
         // Propagation du vrai index OAM même pour les pixels transparents HD
+        _hdSprHashCopy[targetX] = _currentSprite.HdHash;
         _hdSpriteBufferCopy[targetX].OamIndex = _currentSprite.FetchOamIndex;
         _hdSpriteBufferCopy[targetX].IsSprite = true;
         _hdSpriteBufferCopy[targetX].SnesPriorityLevel = _currentSprite.Priority;
@@ -2014,6 +2020,8 @@ void SnesPpu::RenderSprites(const uint8_t priority[4])
 				dp.Prio = spritePrio;
 				dp.OamPrio = _spritePriority[x];
 				dp.Flags = 1 | (_hdSpriteBuffer[x].HFlip ? 2 : 0) | (_hdSpriteBuffer[x].VFlip ? 4 : 0);
+				dp.Hash = _hdSprHash[x];
+				dp.Pal = (uint8_t)(_spritePalette[x] + 8);
 			}
 
 			if(drawMain && ((_mainScreenFlags[x] & 0x0F) < spritePrio) &&

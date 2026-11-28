@@ -87,6 +87,13 @@ struct SnesHdDioRuntime
 	uint32_t S2oVersion = 0;
 	std::unordered_map<uint64_t, std::shared_ptr<std::vector<float>>> S2oBuf;
 	int T2oLast = -1, S2oLast = -1;
+	// <background>...,wide= / tall= : fonds de L0 dessines par le GPU (doc 52) ; copie premultipliee des PNG qui ont de la transparence
+	std::unordered_map<const void*, std::vector<uint32_t>> BgPremul;
+	std::unordered_map<const void*, uint8_t> BgOpaque; // 1 = PNG opaque (envoye tel quel), 0 = copie premultipliee
+	// PNG trop grand pour une texture GPU (> 8192 px de cote) : fenetre torique (HdDioramaBgPlane::RingKey) autour de la vue ;
+	// X0 / Y0 = pixel HD du PNG au debut de la fenetre ; Stage = pixels des rectangles envoyes a cette image
+	struct BgRing { const void* Bm = nullptr; uint32_t Tw = 0, Th = 0; int64_t X0 = 0, Y0 = 0; bool Valid = false; std::vector<std::vector<uint32_t>> Stage; };
+	std::unordered_map<const void*, BgRing> Rings;
 	// envoi partiel (perf) : empreinte de chaque ligne SNES de L0..L3 a l'image precedente, lignes a renvoyer
 	uint32_t RowHash[4][240] = {}, RowHashNew[4][240] = {};
 	uint8_t Dirty[4][240] = {};
@@ -431,6 +438,23 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	bool sky = false;
 	for(const HdDioramaSkyboxRule& r : D.DioramaSkyboxRules) { if(CondsOk(r.Conditions)) { sky = true; break; } }
 
+	// <background>...,wide=N,tall=N sur L0 : fond dessine par le GPU (plan du PNG envoye une fois, doc 52), prolonge de N pixels de
+	// chaque cote. Ses pixels ne sont pas mis dans L0 (qui reste d'une couleur : pas d'envoi). 8 au plus, du plus loin au plus pres.
+	std::vector<const SnesHdBackgroundInfo*> gpuBgs;
+	bool gpuZ[256] = {};
+	int gpuMx = 0, gpuMy = 0;
+	for(const auto& b : pack.Backgrounds) {
+		if(!b || !b->Bitmap || (b->DioWideX <= 0 && b->DioWideY <= 0) || b->ZIndex < 0 || b->ZIndex > 255) continue;
+		if(b->Bitmap->Width == 0 || b->Bitmap->PixelData.size() < (size_t)b->Bitmap->Width * b->Bitmap->Height) continue;
+		if(layerOfZ((uint8_t)b->ZIndex) != 0 || !b->MatchesCondition()) continue;
+		if(gpuBgs.size() >= 8) { LogOnce(rt, 21, "<background> wide= / tall= : 8 fonds au plus dessines par le GPU, les suivants restent dans L0"); break; }
+		gpuBgs.push_back(b.get());
+		gpuZ[b->ZIndex] = true;
+		gpuMx = std::max(gpuMx, b->DioWideX); gpuMy = std::max(gpuMy, b->DioWideY);
+	}
+	std::sort(gpuBgs.begin(), gpuBgs.end(), [](const SnesHdBackgroundInfo* a, const SnesHdBackgroundInfo* b) { return a->ZIndex < b->ZIndex; });
+	const bool gpuAny = !gpuBgs.empty();
+
 	// --- couches ---
 	const uint32_t W = f.OutW, H = f.OutH, S = std::max<uint32_t>(1, f.Scale);
 	const size_t pixels = (size_t)W * H;
@@ -479,7 +503,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 			const int hf = (r.Flags & 2) ? 1 : 0, vf = (r.Flags & 4) ? 1 : 0;
 			return !((k.HMir >= 0 && hf != k.HMir) || (k.VMir >= 0 && vf != k.VMir));
 		};
-		// Tile2Obj : hash de la tile de BG du releve (calcule par la PPU, meme sans <tile> dans le pack), sinon celui de la tile HD
+		// Tile2Obj / Sprite2Obj : hash de la tile du releve (calcule par la PPU, meme sans <tile> dans le pack), sinon celui de la tile HD
 		auto bgHash = [](const SnesHdDioPixel& r) -> uint64_t { return r.Hash ? r.Hash : (r.Tile ? r.Tile->MemoryHash : 0); };
 		auto bgPalOk = [](const SnesHdDiorama::ObjTileKey& k, const SnesHdDioPixel& r) {
 			if(k.AnyPalette) return true;
@@ -557,9 +581,11 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				if(r.Parts.empty() || !CondsOk(r.Conditions)) continue;
 				int inst = 0;
 				std::fill(seen.begin(), seen.end(), (uint8_t)0);
-				auto matches = [&](const SnesHdDioPixel& q) {
-					if(!(q.Flags & 1) || !q.Tile || !palOk(k, q)) return false;
-					for(uint64_t h : k.Hashes) { if(q.Tile->MemoryHash == h) return true; }
+				auto matches = [&](const SnesHdDioPixel& q) { // tile du pack ou non (hash releve par la PPU)
+					if(!(q.Flags & 1) || !bgPalOk(k, q)) return false;
+					const uint64_t qh = bgHash(q);
+					if(!qh) return false;
+					for(uint64_t h : k.Hashes) { if(qh == h) return true; }
 					return false;
 				};
 				for(int y = 0; y < 239; y++) {
@@ -815,7 +841,16 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 						const size_t bi = (size_t)m * pixels + i;
 						if(f.BgZ[bi] == z && (f.BgCol[bi] >> 24)) backdrop = false;
 					}
-					lv[own] = backdrop ? 0u : c;
+					// fond dessine par le GPU (wide= / tall=) visible a ce pixel : rien dans L0, le plan du PNG est juste devant
+					bool gpuHere = false;
+					if(gpuAny && own == 0 && gpuZ[z] && f.BgCol) {
+						for(int m = 0; m < 4 && !gpuHere; m++) {
+							if(!(f.BgPileMask & (1u << m))) continue;
+							const size_t bi = (size_t)m * pixels + i;
+							if(f.BgZ[bi] == z && (f.BgCol[bi] >> 24) == 255) gpuHere = true;
+						}
+					}
+					lv[own] = (backdrop || gpuHere) ? 0u : c;
 					ownRank = own;
 				}
 				// remplissage sous le pixel visible : sources de rang inferieur, de la plus prioritaire a la moins prioritaire ; si la
@@ -835,6 +870,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 					for(int m = 0; f.BgCol && m < 4; m++) { if(!(f.BgPileMask & (1u << m))) continue; // fonds du pack : une pile par BG d'ancrage (candidat 5 + m)
 						const size_t bi = (size_t)m * pixels + i;
 						if(f.BgZ[bi] == z || !(f.BgCol[bi] >> 24)) continue;
+						if(gpuAny && gpuZ[f.BgZ[bi]] && layerOfZ(f.BgZ[bi]) == 0) continue; // dessine par le GPU
 						addCand(5 + m, layerOfZ(f.BgZ[bi]), f.BgZ[bi], 0);
 					}
 					const uint32_t u = hx % S;
@@ -1043,6 +1079,127 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		if(uni) scene.Clear = c0 | 0xFF000000u;
 	}
 	for(int k = 0; k < 4; k++) scene.RowDirty[k] = rt.Dirty[k]; // envoi partiel (G3h) : lignes SNES changees
+
+	// <background>...,wide=N,tall=N : plans des fonds dessines par le GPU (HdDioramaBgPlane, doc 52) juste devant L0 ; a plat en topDown.
+	// Decalage = celui du filtre a la ligne 112 (couche maitre, ramx= / ramy=, vitesse, operateur, offset) : un seul defilement par image.
+	scene.BgCount = 0;
+	scene.BgYStart = 0.0f;
+	if(gpuAny) {
+		const float mgW = (float)std::max(gpuMx, gpuMy);
+		scene.BgMargin = (td && rt.FloorMargin >= 0.0f) ? std::max(rt.FloorMargin, mgW) : mgW;
+		for(const SnesHdBackgroundInfo* bg : gpuBgs) {
+			const SnesHdPackBitmapInfo* bm = bg->Bitmap;
+			const bool ring = bm->Width > 8192 || bm->Height > 8192;
+			uint8_t& opq = rt.BgOpaque.emplace(bm, ring ? 1 : 2).first->second;
+			if(opq == 2) { // une fois par PNG : opaque -> envoye tel quel ; sinon copie premultipliee (texture filtree sans halo)
+				opq = 1;
+				for(uint32_t c : bm->PixelData) { if((c >> 24) != 255) { opq = 0; break; } }
+				if(!opq) { std::vector<uint32_t>& pm = rt.BgPremul[bm]; pm.resize(bm->PixelData.size()); for(size_t q = 0; q < pm.size(); q++) pm[q] = Premul(bm->PixelData[q]); }
+			}
+			const int line = 112, bi = std::clamp(bg->MasterScrollLayer - 1, 0, 3);
+			int msx = 0, msy = 0;
+			if(f.Screen) { msx = f.Screen->ScanlineHScroll[line][bi]; msy = f.Screen->ScanlineVScroll[line][bi]; }
+			float rv = 0.0f;
+			if(!bg->RamScrollX.Empty() && pack.EvalWatchExpr(bg->RamScrollX, rv)) msx = (int)rv;
+			if(!bg->RamScrollY.Empty() && pack.EvalWatchExpr(bg->RamScrollY, rv)) msy = (int)rv;
+			const uint32_t fr = f.Screen ? f.Screen->FrameNumber : 0u;
+			int csx, csy;
+			switch(bg->ScrollSpeedOperator) { // meme calcul que SnesHdVideoFilter
+				case SnesHdBackgroundInfo::ScrollOperator::Divide:
+					csx = bg->ScrollXRatio != 0.0f ? (int)(msx / bg->ScrollXRatio) : msx; csy = bg->ScrollYRatio != 0.0f ? (int)(msy / bg->ScrollYRatio) : msy; break;
+				case SnesHdBackgroundInfo::ScrollOperator::Plus:
+					csx = msx + (int)(bg->ScrollXRatio * fr); csy = msy + (int)(bg->ScrollYRatio * fr); break;
+				case SnesHdBackgroundInfo::ScrollOperator::Minus:
+					csx = msx - (int)(bg->ScrollXRatio * fr); csy = msy - (int)(bg->ScrollYRatio * fr); break;
+				default:
+					csx = (int)(msx * bg->ScrollXRatio); csy = (int)(msy * bg->ScrollYRatio); break;
+			}
+			HdDioramaBgPlane& bp = scene.Bg[scene.BgCount++];
+			bp.Pix = opq ? bm->PixelData.data() : rt.BgPremul[bm].data();
+			bp.W = bm->Width; bp.H = bm->Height;
+			// pixel HD du PNG = pixel HD de l'image + (defilement + offset) x echelle (comme le filtre, qui dessine en coordonnees de l'image)
+			bp.OffX = (float)((csx + bg->OffsetX) * (int)S);
+			bp.OffY = (float)((csy + bg->OffsetY) * (int)S);
+			bp.Bright = std::min(1.0f, bg->Brightness);
+			bp.TileX = bg->TileX; bp.TileY = bg->TileY;
+			bp.Flat = td; bp.HasZ = false;
+			bp.RingKey = nullptr; bp.UpdN = 0;
+			if(ring) {
+				// fenetre torique : vue + marge + 128 pixels SNES de reserve de chaque cote (8192 px HD au plus) ; seules les bandes
+				// qui entrent dans la fenetre quand la vue avance sont envoyees (fenetre entiere au premier affichage ou apres un saut)
+				SnesHdDioRuntime::BgRing& R = rt.Rings[bg];
+				const int64_t s64 = (int64_t)S, mgHd = (int64_t)(scene.BgMargin * (float)S), slack = 128 * s64;
+				const uint32_t tw = (uint32_t)std::min<int64_t>(8192, (int64_t)W + 2 * mgHd + 2 * slack);
+				const uint32_t th = (uint32_t)std::min<int64_t>(8192, (int64_t)H + 2 * mgHd + 2 * slack);
+				const int64_t nx0 = (int64_t)bp.OffX - mgHd, nx1 = (int64_t)bp.OffX + (int64_t)W + mgHd; // pixels HD du PNG vus
+				const int64_t ny0 = (int64_t)bp.OffY - mgHd, ny1 = (int64_t)bp.OffY + (int64_t)H + mgHd;
+				if(nx1 - nx0 > (int64_t)tw || ny1 - ny0 > (int64_t)th) LogOnce(rt, 22, "<background> wide= / tall= : marge trop grande pour la fenetre de 8192 px, bords coupes");
+				for(auto& v : R.Stage) v.clear();
+				R.Stage.clear();
+				const SnesHdBackgroundInfo* bgc = bg;
+				// rectangle du PNG (pixels HD) -> rectangles de la texture (modulo la taille), pixels premultiplies (hors PNG : transparent)
+				auto addRect = [&](int64_t px0, int64_t py0, int64_t w, int64_t h) {
+					auto md = [](int64_t a, int64_t m) { a %= m; return a < 0 ? a + m : a; };
+					for(int64_t yy = py0; yy < py0 + h; ) {
+						const int64_t ty = md(yy, th), hh = std::min<int64_t>(py0 + h - yy, (int64_t)th - ty);
+						for(int64_t xx = px0; xx < px0 + w; ) {
+							const int64_t tx = md(xx, tw), ww = std::min<int64_t>(px0 + w - xx, (int64_t)tw - tx);
+							if(bp.UpdN < 16) {
+								R.Stage.emplace_back((size_t)(ww * hh));
+								std::vector<uint32_t>& st = R.Stage.back();
+								const int bw = (int)bm->Width, bh = (int)bm->Height;
+								auto fillRows = [&](int64_t r0, int64_t r1) {
+									for(int64_t r = r0; r < r1; r++) {
+										int64_t py = yy + r;
+										uint32_t* d = st.data() + (size_t)(r * ww);
+										if(bgc->TileY) py = md(py, bh);
+										if(py < 0 || py >= bh) { std::fill(d, d + ww, 0u); continue; }
+										const uint32_t* srow = bm->PixelData.data() + (size_t)py * bw;
+										for(int64_t c = 0; c < ww; c++) {
+											int64_t px = xx + c;
+											if(bgc->TileX) px = md(px, bw);
+											if(px < 0 || px >= bw) { d[c] = 0u; continue; }
+											uint32_t col = srow[px];
+											if(bgc->AlphaFactor < 1.0f) col = (col & 0xFFFFFFu) | ((uint32_t)((col >> 24) * bgc->AlphaFactor) << 24);
+											d[c] = Premul(col);
+										}
+									}
+								};
+								if(f.Pool && f.Pool->Size() > 1 && hh >= 64) {
+									const int nt = f.Pool->Size();
+									f.Pool->Run(nt, [&](int t) { fillRows(hh * t / nt, hh * (t + 1) / nt); });
+								} else fillRows(0, hh);
+								HdDioramaBgPlane::RingUpd& u = bp.Upd[bp.UpdN++];
+								u.X = (uint32_t)tx; u.Y = (uint32_t)ty; u.W = (uint32_t)ww; u.H = (uint32_t)hh; u.Pix = st.data();
+							}
+							xx += ww;
+						}
+						yy += hh;
+					}
+				};
+				const int64_t cx0 = (nx0 + nx1) / 2 - (int64_t)tw / 2, cy0 = (ny0 + ny1) / 2 - (int64_t)th / 2; // fenetre centree sur la vue
+				if(!R.Valid || R.Tw != tw || R.Th != th || R.Bm != bm) {
+					R.Bm = bm; R.Tw = tw; R.Th = th; R.X0 = cx0; R.Y0 = cy0; R.Valid = true;
+					addRect(R.X0, R.Y0, tw, th);
+				} else {
+					const bool inX = nx0 >= R.X0 && nx1 <= R.X0 + (int64_t)tw, inY = ny0 >= R.Y0 && ny1 <= R.Y0 + (int64_t)th;
+					const int64_t ox0 = R.X0, oy0 = R.Y0;
+					const int64_t x0n = inX ? ox0 : cx0, y0n = inY ? oy0 : cy0;
+					const int64_t dx = x0n - ox0, dy = y0n - oy0;
+					if(std::llabs(dx) >= (int64_t)tw || std::llabs(dy) >= (int64_t)th) {
+						addRect(x0n, y0n, tw, th); // saut (changement d'ecran) : fenetre entiere
+					} else {
+						if(dx > 0) addRect(ox0 + tw, y0n, dx, th); else if(dx < 0) addRect(x0n, y0n, -dx, th); // colonnes entrees
+						if(dy > 0) addRect(x0n, oy0 + th, tw, dy); else if(dy < 0) addRect(x0n, y0n, tw, -dy); // lignes entrees
+					}
+					R.X0 = x0n; R.Y0 = y0n;
+				}
+				bp.RingKey = bg; bp.RingW = tw; bp.RingH = th;
+				if(bp.UpdN >= 16) LogOnce(rt, 23, "<background> fenetre torique : plus de 16 rectangles a envoyer, image incomplete");
+			}
+		}
+		LogOnce(rt, 20, "<background> wide= / tall= : " + std::to_string(gpuBgs.size()) + " fond(s) dessine(s) par le GPU devant L0, marge " + std::to_string((int)scene.BgMargin) + " pixels SNES");
+	}
 	scene.RowY0 = 0; scene.RowScale = S;
 
 	// G5 : skybox (copie de GbHdDiorama.cpp)
@@ -1464,6 +1621,78 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		if(extActive) {
 			scene.ExtScrollX = wx; scene.ExtScrollY = wy;
 			LogOnce(rt, 15, "<DioramaExtend> : " + std::to_string(extActive) + " regle(s) active(s) sur " + std::to_string(D.DioramaExtendRules.size()));
+		}
+	}
+
+	// <DioramaObject>...,anchor=bgN (objet du monde, copie de HdNesPack::DetectWorldObj) : N = Z (zindex) du <background> d'ancrage ;
+	// x= / y= = pixel SNES du PNG de ce fond (PNG HD / echelle). Position a l'ecran = x - defilement du fond (ligne 112, ramx= / ramy=,
+	// vitesse et operateur du fond, offset). Hauteur de base : sol (auto / floor), dessus du groupe gK, ou base=nombre.
+	if(!D.WorldObjRules.empty() && f.Screen) {
+		for(size_t ri = 0; ri < D.WorldObjRules.size(); ri++) {
+			const HdDioramaTile2ObjRule& r = D.WorldObjRules[ri];
+			if(r.Parts.empty() || !CondsOk(r.Conditions)) continue;
+			const SnesHdBackgroundInfo* bg = nullptr;
+			for(const auto& b : pack.Backgrounds) {
+				if(b && b->Bitmap && b->ZIndex == r.AnchorPrio && b->MatchesCondition()) { bg = b.get(); break; }
+			}
+			const bool diag = r.Debug && (f.FrameNumber % 120) == 0;
+			if(!bg) {
+				if(diag) MessageManager::Log("[HD-SNES-WORLDOBJ] objet " + std::to_string(ri + 1) + " : aucun <background> actif de Z " + std::to_string(r.AnchorPrio) + " a cette image");
+				continue;
+			}
+			const int line = 112, bi = std::clamp(bg->MasterScrollLayer - 1, 0, 3);
+			int msx = f.Screen->ScanlineHScroll[line][bi], msy = f.Screen->ScanlineVScroll[line][bi];
+			float rv = 0.0f;
+			if(!bg->RamScrollX.Empty() && pack.EvalWatchExpr(bg->RamScrollX, rv)) msx = (int)rv;
+			if(!bg->RamScrollY.Empty() && pack.EvalWatchExpr(bg->RamScrollY, rv)) msy = (int)rv;
+			const uint32_t fr = f.Screen->FrameNumber;
+			int csx = 0, csy = 0;
+			switch(bg->ScrollSpeedOperator) { // meme calcul que le filtre (SnesHdVideoFilter, fonds)
+				case SnesHdBackgroundInfo::ScrollOperator::Divide:
+					csx = bg->ScrollXRatio != 0.0f ? (int)(msx / bg->ScrollXRatio) : msx; csy = bg->ScrollYRatio != 0.0f ? (int)(msy / bg->ScrollYRatio) : msy; break;
+				case SnesHdBackgroundInfo::ScrollOperator::Plus:
+					csx = msx + (int)(bg->ScrollXRatio * fr); csy = msy + (int)(bg->ScrollYRatio * fr); break;
+				case SnesHdBackgroundInfo::ScrollOperator::Minus:
+					csx = msx - (int)(bg->ScrollXRatio * fr); csy = msy - (int)(bg->ScrollYRatio * fr); break;
+				default:
+					csx = (int)(msx * bg->ScrollXRatio); csy = (int)(msy * bg->ScrollYRatio); break;
+			}
+			const float ox = (float)(csx + bg->OffsetX), oy = (float)(csy + bg->OffsetY); // pixel SNES du PNG au coin haut gauche de l'ecran
+			const float sx = r.WX - ox, sy = r.WY - oy; // coordonnees de l'image (le filtre dessine les fonds dans ce repere)
+			if(diag) {
+				char b[256];
+				snprintf(b, sizeof(b), "[HD-SNES-WORLDOBJ] objet %d : centre de l'ecran = x=%.0f,y=%.0f (PNG SNES ; HD %.0f,%.0f) ; objet x=%.0f,y=%.0f -> ecran %.0f,%.0f%s",
+					(int)ri + 1, ox + 128.0f, oy + 112.0f, (ox + 128.0f) * (float)S, (oy + 112.0f) * (float)S, r.WX, r.WY, sx, sy,
+					(sx >= 0 && sx < scene.W && sy >= 0 && sy < scene.H) ? " (a l'ecran)" : " (hors ecran)");
+				MessageManager::Log(b);
+			}
+			const float m = 256.0f + r.Radius + (rt.FloorMargin > 0.0f ? rt.FloorMargin : 0.0f);
+			if(sx < -m || sx > scene.W + m || sy < -m || sy > scene.H + m) continue; // loin de l'ecran
+			auto groupTop = [&](int g) { return (g >= 0 && (size_t)g < D.DioramaDepthGroups.size()) ? D.DioramaDepthGroups[(size_t)g].Z + D.DioramaDepthGroups[(size_t)g].T * 8.0f : 0.0f; };
+			float base = 0.0f; // auto : les <background> SNES ne sont pas dans un groupe -> sol
+			if(r.BaseMode == 1) base = groupTop(r.BaseGroup);
+			else if(r.BaseMode == 2) base = r.BaseZ;
+			const bool animated = r.Gltf && r.AnimIndex >= 0 && r.PartTris.size() == r.Parts.size();
+			if(animated) {
+				S2oPose(rt, r.Id.empty() ? ("#w" + std::to_string(ri)) : r.Id, r, rt.Calls);
+				rt.S2oVersion++;
+			}
+			for(size_t pi = 0; pi < r.Parts.size(); pi++) {
+				const HdDioramaTile2ObjPart& part = r.Parts[pi];
+				HdDioramaObjectRule o;
+				o.Mesh = part.Mesh; o.Tex = part.Tex; o.Color = r.Color;
+				if(animated) {
+					std::shared_ptr<std::vector<float>>& buf = rt.S2oBuf[((uint64_t)(0x8000u + ri) << 32) | (uint64_t)(pi & 0xFF)];
+					if(!buf) buf = std::make_shared<std::vector<float>>();
+					HdGltfSkinPart(*r.Gltf, r.PartTris[pi], &rt.S2oPal, *buf);
+					o.Mesh = buf; o.MeshVersion = rt.S2oVersion;
+				}
+				const float elev = base + r.Elevation;
+				o.X = sx; o.Y = sy - elev; o.Z = 0.0f;
+				o.Scale = r.Scale; o.RotY = r.RotY; o.RotX = r.RotX; o.RotZ = r.RotZ; o.Radius = r.Radius;
+				o.FromTile2Obj = true; o.BottomY = sy; o.Elevation = elev; o.CastShadow = r.CastShadow; o.Lit = r.Lit; o.Bright = r.Bright;
+				rt.T2oInst.push_back(o);
+			}
 		}
 	}
 

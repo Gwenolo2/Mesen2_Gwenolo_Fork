@@ -336,8 +336,8 @@ struct SnesHdDioPixel
 	uint8_t Prio = 0;
 	uint8_t Flags = 0;
 	uint8_t OamPrio = 0; // sprites : priorite OAM brute (0..3)
-	uint8_t Pal = 0;     // BG : palette de la tile (0..7, comme la colonne palette de <tile>)
-	uint64_t Hash = 0;   // BG : hash memoire de la tile, meme sans <tile> dans le pack (Tile2Obj) ; 0 = inconnu
+	uint8_t Pal = 0;     // palette de la tile (BG 0..7, sprites 8..15, comme la colonne palette de <tile>)
+	uint64_t Hash = 0;   // BG et sprites : hash memoire de la tile, meme sans <tile> dans le pack (Tile2Obj) ; 0 = inconnu
 };
 constexpr uint32_t SnesHdDioSources = 5; // BG1..BG4, sprites
 // =========================================================
@@ -545,6 +545,8 @@ struct SnesHdBackgroundInfo
 	// ramx= / ramy= : défilement de base lu en RAM ($nom de <watchMemoryAddress>) à la place du défilement PPU de la couche maître
 	HdWatchExpr RamScrollX;
 	HdWatchExpr RamScrollY;
+	// diorama (doc 51, doc 59) : wide=N / tall=N : le fond se prolonge au-dela de l'ecran (pixels SNES de chaque cote), s'il est sur L0
+	int DioWideX = 0, DioWideY = 0;
 	ScrollOperator ScrollSpeedOperator = ScrollOperator::Multiply; // Défaut 'multiply' / '*'
 
 	std::vector<SnesHdPackCondition*> Conditions;

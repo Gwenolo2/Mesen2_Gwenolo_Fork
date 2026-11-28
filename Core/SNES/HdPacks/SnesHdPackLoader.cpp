@@ -3356,11 +3356,20 @@ else if(StringUtilities::ToLower(lineContent.substr(0, 11)) == "<2dtexture>") {
 
 			std::string data = lineContent.substr(12);
 			std::vector<std::string> tokens = StringUtilities::Split(data, ',');
-			// Options nommees ramx=expr / ramy=expr : retirees avant la lecture positionnelle
+			// Options nommees ramx=expr / ramy=expr, wide=N / tall=N (diorama) : retirees avant la lecture positionnelle
 			HdWatchExpr bgRamX, bgRamY;
+			int bgWide = 0, bgTall = 0;
 			for(size_t ti = 1; ti < tokens.size(); ) {
 				std::string tk = StringUtilities::Trim(tokens[ti]);
 				std::string low = StringUtilities::ToLower(tk);
+				if(low.compare(0, 5, "wide=") == 0 || low.compare(0, 5, "tall=") == 0) {
+					int v = -1;
+					try { v = std::stoi(low.substr(5)); } catch(...) { v = -1; }
+					if(v < 0 || v > 1024) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <background> : " + tk + " : 0 a 1024 (pixels SNES) attendu, option ignoree.");
+					else (low[0] == 'w' ? bgWide : bgTall) = v;
+					tokens.erase(tokens.begin() + ti);
+					continue;
+				}
 				bool isX = low.compare(0, 5, "ramx=") == 0;
 				bool isY = low.compare(0, 5, "ramy=") == 0;
 				if(isX || isY) {
@@ -3510,6 +3519,7 @@ else if(StringUtilities::ToLower(lineContent.substr(0, 11)) == "<2dtexture>") {
 
 
 				bg->RamScrollX = bgRamX;
+				bg->DioWideX = bgWide; bg->DioWideY = bgTall;
 				bg->RamScrollY = bgRamY;
 				bg->TileX = tileX;
 				if(tokens.size() > 14) {

@@ -169,6 +169,9 @@ private:
 
 	SnesHdPixelData _hdSpriteBuffer[256] = {};
 	SnesHdPixelData _hdSpriteBufferCopy[256] = {};
+	// Diorama SNES (Sprite2Obj) : hash memoire de la tile de sprite de chaque pixel (meme sans <tile> dans le pack)
+	uint64_t _hdSprHash[256] = {};
+	uint64_t _hdSprHashCopy[256] = {};
 	// Buffer secondaire pour les sprites "derrière" (perdants lors d'un chevauchement)
 	SnesHdPixelData _hdSpriteBufferBehind[256] = {};
 	SnesHdPixelData _hdSpriteBufferCopyBehind[256] = {};
