@@ -2554,7 +2554,13 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 				for(auto& kv : keys) {
 					try {
 						const std::string& k = kv.first; const std::string& v = kv.second;
-						if(k == "tile") { lt->OnTile = true; lt->TileHash = (uint32_t)HexUtilities::FromHex(v); }
+						if(k == "tile") {
+							lt->OnTile = true;
+							for(std::string& h : StringUtilities::Split(v, '|')) { h = StringUtilities::Trim(h); if(!h.empty()) lt->TileHashes.push_back((uint32_t)HexUtilities::FromHex(h)); }
+							if(!lt->TileHashes.empty()) lt->TileHash = lt->TileHashes[0];
+							if(lt->TileHashes.size() < 2) lt->TileHashes.clear();
+						}
+						else if(k == "block" || k == "bloc") lt->TileBlock = std::clamp(std::stoi(v), 0, 16);
 						else if(k == "map") parseMap(v, lt->AnyMap, lt->MapHash, lt->MapHashes);
 						else if(k == "height" || k == "hauteur") lt->Height = std::stof(v);
 						else if(k == "radius" || k == "rayon") lt->Radius = std::max(1.0f, std::stof(v));
@@ -2652,7 +2658,38 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 								md->Path.push_back(p);
 							}
 						}
-						else if(k == "tile") { md->OnTile = true; md->TileHash = (uint32_t)HexUtilities::FromHex(v); }
+						else if(k == "tile") {
+							md->OnTile = true;
+							for(std::string& h : StringUtilities::Split(v, '|')) { h = StringUtilities::Trim(h); if(!h.empty()) md->TileHashes.push_back((uint32_t)HexUtilities::FromHex(h)); }
+							if(!md->TileHashes.empty()) md->TileHash = md->TileHashes[0];
+							if(md->TileHashes.size() < 2) md->TileHashes.clear(); // une seule tile : un modele par case (comportement d'origine)
+						}
+						else if(k == "block" || k == "bloc") md->TileBlock = std::clamp(std::stoi(v), 0, 16);
+						else if(k == "sprite") {
+							md->OnSprite = true;
+							for(std::string& h : StringUtilities::Split(v, '|')) { h = StringUtilities::Trim(h); if(!h.empty()) md->SprHashes.push_back(std::stoull(h, nullptr, 16)); }
+						}
+						else if(k == "spriteimage") {
+							md->OnSprite = true;
+							md->SprImage = StringUtilities::ToLower(v);
+							for(char& ch : md->SprImage) if(ch == '\\') ch = '/';
+						}
+						else if(k == "heading" || k == "cap") {
+							const std::string m = StringUtilities::ToLower(v);
+							if(m == "motion" || m == "mouvement") md->HeadingMode = 0;
+							else if(m == "camera") md->HeadingMode = 1;
+							else if(m == "none" || m == "fixed" || m == "fixe" || m == "off") md->HeadingMode = 3;
+							else {
+								std::string err;
+								if(HdWatchExpr::Parse(v, outData->WatchedVars, md->HeadingExpr, err)) md->HeadingMode = 2;
+								else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7model> : heading : " + err + " (declarer le <watchMemoryAddress> avant), cap par le mouvement.");
+							}
+						}
+						else if(k == "headingunit") md->HeadingUnit = std::max(1e-3f, std::stof(v));
+						else if((k == "fit" || k == "size") && StringUtilities::ToLower(v) == "sprite") md->SprFit = true;
+						else if(k == "group" || k == "groupe") { const std::string m = StringUtilities::ToLower(v); md->SprGroupMode = (m == "stack" || m == "pile") ? 1 : ((m == "oam" || m == "none" || m == "aucun") ? 2 : 0); }
+						else if(k == "static" || k == "fixe") { const std::string m = StringUtilities::ToLower(v); md->SprStatic = (m == "on" || m == "1" || m == "true"); }
+						else if(k == "hide" || k == "hidesprite") { const std::string m = StringUtilities::ToLower(v); md->HideSprite = !(m == "off" || m == "0" || m == "false"); }
 						else if(k == "map") SnesHdParseMaps(v, md->AnyMap, md->MapHash, md->MapHashes);
 						else if(k == "scale" || k == "echelle") md->Scale = std::stof(v);
 						else if(k == "height" || k == "hauteur") wantHeight = std::stof(v);
@@ -2667,7 +2704,7 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 					} catch(...) {}
 				}
 				size_t pi = 0;
-				if(!md->OnTile && pi < positional.size()) {
+				if(!md->OnTile && !md->OnSprite && pi < positional.size()) {
 					SnesHdParseMaps(positional[pi++], md->AnyMap, md->MapHash, md->MapHashes);
 				}
 				if(pi + 1 < positional.size()) {

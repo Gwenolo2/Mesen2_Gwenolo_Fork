@@ -1346,6 +1346,8 @@ struct SnesHdM7ModelInfo
 	std::vector<uint32_t> MapHashes; // A|B|C : toutes les cartes acceptees (cartes animees : un hash par etape)
 	bool OnTile = false;
 	uint32_t TileHash = 0;
+	int TileBlock = 0;                // block=N : blocs de N x N cases (blocs colles les uns aux autres separes) ; 0 = cases voisines
+	std::vector<uint32_t> TileHashes; // tile=H1|H2|.. : cases voisines de ces tiles = un bloc = un modele, pose au centre du bloc (toutes orientations)
 	float X = 0, Y = 0;          // position sur la carte (texels)
 	float Scale = 8.0f;          // texels de carte par unite OBJ (8 = 1 unite fait une tile)
 	float Rotation = 0.0f;       // degres, autour de la verticale
@@ -1378,6 +1380,19 @@ struct SnesHdM7ModelInfo
 	// ou se trouve la camera. Sans : carte fixe (Mario Kart), x / y du modele en texels de la carte. debug=on : journal [HD-M7WORLD].
 	HdWatchExpr WorldX, WorldY;
 	bool Debug = false;
+	// <m7model>sprite= / spriteimage= : modele pose a la place des sprites reconnus (karts) ; un modele par groupe de sprites qui se touchent
+	bool OnSprite = false;
+	std::vector<uint64_t> SprHashes;  // sprite=H1|H2|.. : hash des <tile> du sprite
+	std::string SprImage;             // spriteimage=NOM.png : <tile> HD du sprite tirees de ce PNG (fin du chemin, minuscules)
+	int HeadingMode = 0;              // heading= : 0 motion (sens du deplacement), 1 camera, 2 expression RAM (cap boussole, 0 = nord), 3 none (rotation= seule)
+	bool SprStatic = false;
+	bool SprFit = false;
+	int SprGroupMode = 0;             // group= : 0 touch (entrees OAM qui se touchent), 1 stack (empilees verticalement, meme colonne), 2 oam (chaque entree seule)              // fit=sprite : taille prise a chaque image sur le sprite (hauteur des pixels visibles), comme l'illusion du jeu           // static=on : objet immobile (decor, objets poses) : position moyennee d'une image a l'autre (pas de tremblement)
+	HdWatchExpr HeadingExpr;
+	float HeadingUnit = 360.0f;       // headingunit= : valeur de l'expression pour un tour complet (256 pour un octet)
+	bool HideSprite = true;           // hide= : sprite d'origine retire
+	struct SprTrack { double U = 0, V = 0, RefU = 0, RefV = 0; float Yaw = 0; bool HasYaw = false; uint32_t Frame = 0; double SumW = 0, SumU = 0, SumV = 0; };
+	std::vector<SprTrack> SprTracks;  // suivi d'une image a l'autre (cap par le mouvement)
 	std::vector<SnesHdPackCondition*> Conditions;
 
 	// --- Animation glTF ---
@@ -1472,6 +1487,8 @@ struct SnesHdM7LightInfo
 	std::vector<uint32_t> MapHashes; // A|B|C : toutes les cartes acceptees (cartes animees : un hash par etape)
 	bool OnTile = false;          // une lumiere au centre de chaque case contenant la tile TileHash
 	uint32_t TileHash = 0;
+	std::vector<uint32_t> TileHashes; // tile=H1|H2|.. : une lumiere au centre de chaque bloc de ces tiles (comme <m7model>)
+	int TileBlock = 0;                // block=N : blocs de N x N cases
 	float X = 0, Y = 0;           // position sur la carte (texels)
 	float Dx = 0, Dy = 0;         // tile= : decalage depuis le centre de la case (texels ; 4,4 = coin commun de 4 cases)
 	float Height = 8.0f;          // hauteur de la source (texels)

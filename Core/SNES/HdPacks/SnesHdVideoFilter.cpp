@@ -256,6 +256,53 @@ struct SnesHdM7LitCache
 	std::vector<float> Feet;            // 3 flottants par sprite au sol
 };
 static SnesHdM7LitCache s_m7Lit[2];
+
+// <m7model> / <m7light> tile=H1|H2|.. : centres (texels de la carte) des blocs de cases portant une de ces tiles.
+// block > 0 : carres de block x block cases (blocs colles separes) ; sinon cases voisines (8 directions) = un bloc.
+static void SnesHdM7TileBlocks(const std::vector<uint32_t>& cellHash, const std::vector<uint32_t>& hashes, int block, std::vector<std::pair<double, double>>& out)
+{
+	out.clear();
+	if(cellHash.size() != 128 * 128 || hashes.empty()) return;
+	std::vector<uint8_t> mark(cellHash.size(), 0);
+	bool any = false;
+	for(size_t c = 0; c < cellHash.size(); c++) {
+		if(!cellHash[c]) continue;
+		for(uint32_t h : hashes) { if(cellHash[c] == h) { mark[c] = 1; any = true; break; } }
+	}
+	if(!any) return;
+	if(block > 0) {
+		for(int c0 = 0; c0 < 128 * 128; c0++) {
+			if(mark[(size_t)c0] != 1) continue;
+			const int cx = c0 % 128, cy = c0 / 128;
+			bool full = cx + block <= 128 && cy + block <= 128;
+			for(int j = 0; j < block && full; j++) for(int i = 0; i < block && full; i++) full = mark[(size_t)(cy + j) * 128 + (size_t)(cx + i)] == 1;
+			if(!full) { mark[(size_t)c0] = 2; continue; }
+			for(int j = 0; j < block; j++) for(int i = 0; i < block; i++) mark[(size_t)(cy + j) * 128 + (size_t)(cx + i)] = 2;
+			out.push_back({ (double)(cx * 8) + block * 4.0, (double)(cy * 8) + block * 4.0 });
+		}
+		return;
+	}
+	std::vector<int> stk;
+	for(size_t c0 = 0; c0 < mark.size(); c0++) {
+		if(mark[c0] != 1) continue;
+		double su = 0, sv = 0; int n = 0;
+		stk.clear(); stk.push_back((int)c0); mark[c0] = 2;
+		while(!stk.empty()) {
+			const int c = stk.back(); stk.pop_back();
+			const int cx = c % 128, cy = c / 128;
+			su += cx * 8 + 4; sv += cy * 8 + 4; n++;
+			for(int dy = -1; dy <= 1; dy++) {
+				for(int dx = -1; dx <= 1; dx++) {
+					const int nx = cx + dx, ny = cy + dy;
+					if((dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= 128 || ny >= 128) continue;
+					const size_t nc = (size_t)ny * 128 + (size_t)nx;
+					if(mark[nc] == 1) { mark[nc] = 2; stk.push_back((int)nc); }
+				}
+			}
+		}
+		if(n > 0) out.push_back({ su / n, sv / n });
+	}
+}
 // [HD-PASS] detail de la composition : temps cumule des coeurs par type de tache (microsecondes), 12 = <m7tiles> floor=off
 static std::atomic<int64_t> s_cmpUs[13];
 struct SnesHdCmpTimer
@@ -418,6 +465,163 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 
 
 	// ====================================================================
+	// <m7model>sprite= / spriteimage= : SPRITES REMPLACES PAR UN MODELE 3D (karts)
+	// Entrees de la file des sprites HD dont la tile est reconnue (hash ou PNG) ; entrees OAM dont les rectangles se touchent
+	// = un groupe = un modele, pose au point du sol sous le bas du groupe. Le sprite d'origine est retire (hide=on, defaut) :
+	// ses pixels deviennent du sol Mode 7 (pixel voisin de la meme ligne, recale) et ses tiles HD ne sont plus dessinees.
+	// Seulement sur les lignes Mode 7 (capture de la PPU) : ailleurs (interface, carte du bas...), le sprite reste.
+	// ====================================================================
+	struct SprGroup { int Rule; int X0, Y0, X1, Y1; double BX0, BY0, BX1, BY1; }; // coordonnees recadrees (pixels SNES) ; X0..Y1 : tiles (inclus), B : pixels opaques des tiles HD (fin exclue)
+	// pixels opaques d'une tile HD (alpha >= 128), en pixels SNES dans la tile (0..8) : le bas du dessin, pas le bas de la tile 8x8.
+	// Les tailles d'un meme objet (tuyaux, objets poses) n'ont pas toutes leur pied sur la meme ligne de tile : sans cela le pied saute
+	// de quelques pixels quand le jeu change de taille, et le modele avance / recule d'un coup.
+	static std::unordered_map<const SnesHdPackTileInfo*, std::array<float, 4>> s_tileOpaque; // x0, y0, x1, y1 (fin exclue) ; x0 > x1 = vide
+	static const void* s_tileOpaquePack = nullptr;
+	if(s_tileOpaquePack != (const void*)_framePack.get()) { s_tileOpaque.clear(); s_tileOpaquePack = (const void*)_framePack.get(); }
+	auto tileOpaque = [&](const SnesHdPackTileInfo* t) -> std::array<float, 4> {
+		auto it = s_tileOpaque.find(t);
+		if(it != s_tileOpaque.end()) return it->second;
+		std::array<float, 4> b = { 0.0f, 0.0f, 8.0f, 8.0f };
+		const size_t n = t->HdTileData.size();
+		if(n == 0) return b; // tile HD pas encore prete : pas de memoire
+		const int dim = (int)std::lround(std::sqrt((double)n));
+		if(dim > 0 && (size_t)dim * (size_t)dim == n) {
+			int x0 = dim, y0 = dim, x1 = -1, y1 = -1;
+			for(int yy = 0; yy < dim; yy++) {
+				for(int xx = 0; xx < dim; xx++) {
+					if((t->HdTileData[(size_t)yy * dim + xx] >> 24) < 128) continue;
+					x0 = std::min(x0, xx); x1 = std::max(x1, xx); y0 = std::min(y0, yy); y1 = std::max(y1, yy);
+				}
+			}
+			const float k = 8.0f / (float)dim;
+			if(x1 < 0) b = { 1.0f, 1.0f, 0.0f, 0.0f };
+			else b = { x0 * k, y0 * k, (x1 + 1) * k, (y1 + 1) * k };
+		}
+		s_tileOpaque[t] = b;
+		return b;
+	};
+	std::vector<SprGroup> sprGroups;
+	uint8_t sprHide[256] = {};
+	bool anySprHide = false;
+	{
+		const auto& mdlS = _framePack->M7Models;
+		bool anyS = false;
+		for(const auto& m : mdlS) { if(m && m->OnSprite && m->Mesh && m->MatchesCondition()) { anyS = true; break; } }
+		const SnesHdM7LineCapture* capS = anyS ? console->GetPpu()->GetMode7LineCapture() : nullptr;
+		if(capS) {
+			auto m7Row = [&](int cropRow) { const int r = cropRow + (int)srcY; return r >= 0 && r < 240 && capS[r].Valid; };
+			for(size_t mi = 0; mi < mdlS.size(); mi++) {
+				SnesHdM7ModelInfo* m = mdlS[mi].get();
+				if(!m || !m->OnSprite || !m->Mesh || !m->MatchesCondition()) continue;
+				int rx0[128], ry0[128], rx1[128], ry1[128];
+				double bx0[128], by0[128], bx1[128], by1[128];
+				bool has[128] = {}, hasB[128] = {};
+				for(const auto& spr : _framePack->ActiveSpritesQueues[hdReadIndex]) {
+					if(!spr.HdTile || spr.OamIndex >= 128) continue;
+					bool hit = false;
+					for(uint64_t h : m->SprHashes) { if(h == spr.HdTile->MemoryHash) { hit = true; break; } }
+					if(!hit && !m->SprImage.empty() && spr.HdTile->Bitmap) {
+						std::string nm = StringUtilities::ToLower(spr.HdTile->Bitmap->PngName);
+						for(char& ch : nm) if(ch == '\\') ch = '/';
+						hit = nm.size() >= m->SprImage.size() && nm.compare(nm.size() - m->SprImage.size(), m->SprImage.size(), m->SprImage) == 0;
+					}
+					if(!hit) continue;
+					const int x = spr.StartX + sprOffsetX - (int)dstX, y = spr.StartY + sprOffsetY - (int)dstY;
+					const int o = spr.OamIndex;
+					if(!has[o]) { rx0[o] = x; ry0[o] = y; rx1[o] = x + 7; ry1[o] = y + 7; has[o] = true; }
+					else { rx0[o] = std::min(rx0[o], x); ry0[o] = std::min(ry0[o], y); rx1[o] = std::max(rx1[o], x + 7); ry1[o] = std::max(ry1[o], y + 7); }
+					std::array<float, 4> ob = tileOpaque(spr.HdTile);
+					if(ob[0] < ob[2]) {
+						if(spr.HFlip) { const float a = 8.0f - ob[2], c = 8.0f - ob[0]; ob[0] = a; ob[2] = c; }
+						if(spr.VFlip) { const float a = 8.0f - ob[3], c = 8.0f - ob[1]; ob[1] = a; ob[3] = c; }
+						const double qx0 = x + ob[0], qy0 = y + ob[1], qx1 = x + ob[2], qy1 = y + ob[3];
+						if(!hasB[o]) { bx0[o] = qx0; by0[o] = qy0; bx1[o] = qx1; by1[o] = qy1; hasB[o] = true; }
+						else { bx0[o] = std::min(bx0[o], qx0); by0[o] = std::min(by0[o], qy0); bx1[o] = std::max(bx1[o], qx1); by1[o] = std::max(by1[o], qy1); }
+					}
+				}
+				// groupes : rectangles OAM qui se touchent (1 pixel d'ecart au plus)
+				struct G { int X0, Y0, X1, Y1; std::vector<int> Oam; double B0, B1, B2, B3; bool HasB; };
+				std::vector<G> gs;
+				for(int o = 0; o < 128; o++) {
+					if(has[o]) gs.push_back({ rx0[o], ry0[o], rx1[o], ry1[o], { o }, hasB[o] ? bx0[o] : 0, hasB[o] ? by0[o] : 0, hasB[o] ? bx1[o] : 0, hasB[o] ? by1[o] : 0, hasB[o] });
+				}
+				for(bool merged = true; merged;) {
+					merged = false;
+					for(size_t a = 0; a < gs.size() && !merged; a++) {
+						for(size_t b = a + 1; b < gs.size(); b++) {
+							bool join = false;
+							if(m->SprGroupMode == 0) {
+								join = gs[a].X0 <= gs[b].X1 + 1 && gs[b].X0 <= gs[a].X1 + 1 && gs[a].Y0 <= gs[b].Y1 + 1 && gs[b].Y0 <= gs[a].Y1 + 1;
+							} else if(m->SprGroupMode == 1) {
+								// empilees : l'une juste au-dessus de l'autre (0 a 1 pixel d'ecart, pas de recouvrement) et dans la meme colonne
+								// (recouvrement horizontal >= 75 % de la plus etroite) : deux objets voisins ou l'un derriere l'autre restent separes
+								const int ov = std::min(gs[a].X1, gs[b].X1) - std::max(gs[a].X0, gs[b].X0) + 1;
+								const int wmin = std::min(gs[a].X1 - gs[a].X0 + 1, gs[b].X1 - gs[b].X0 + 1);
+								const int gab = gs[b].Y0 - gs[a].Y1 - 1, gba = gs[a].Y0 - gs[b].Y1 - 1; // ecart vertical (0 = colles)
+								join = ov * 4 >= wmin * 3 && ((gab >= 0 && gab <= 1) || (gba >= 0 && gba <= 1));
+							}
+							if(join) {
+								gs[a].X0 = std::min(gs[a].X0, gs[b].X0); gs[a].Y0 = std::min(gs[a].Y0, gs[b].Y0);
+								gs[a].X1 = std::max(gs[a].X1, gs[b].X1); gs[a].Y1 = std::max(gs[a].Y1, gs[b].Y1);
+								gs[a].Oam.insert(gs[a].Oam.end(), gs[b].Oam.begin(), gs[b].Oam.end());
+								if(gs[b].HasB) {
+									if(!gs[a].HasB) { gs[a].B0 = gs[b].B0; gs[a].B1 = gs[b].B1; gs[a].B2 = gs[b].B2; gs[a].B3 = gs[b].B3; gs[a].HasB = true; }
+									else { gs[a].B0 = std::min(gs[a].B0, gs[b].B0); gs[a].B1 = std::min(gs[a].B1, gs[b].B1); gs[a].B2 = std::max(gs[a].B2, gs[b].B2); gs[a].B3 = std::max(gs[a].B3, gs[b].B3); }
+								}
+								gs.erase(gs.begin() + (std::ptrdiff_t)b); merged = true; break;
+							}
+						}
+					}
+				}
+				for(const G& g : gs) {
+					if(!m7Row(g.Y1) && !m7Row(g.Y1 - 1)) continue; // pas pose sur le sol Mode 7
+					if(g.HasB) sprGroups.push_back({ (int)mi, g.X0, g.Y0, g.X1, g.Y1, g.B0, g.B1, g.B2, g.B3 });
+					else sprGroups.push_back({ (int)mi, g.X0, g.Y0, g.X1, g.Y1, (double)g.X0, (double)g.Y0, (double)g.X1 + 1.0, (double)g.Y1 + 1.0 });
+					if(m->HideSprite) { for(int o : g.Oam) sprHide[o] = 1; anySprHide = true; }
+				}
+			}
+		}
+		if(anySprHide) {
+			// ecran secondaire : un sprite qui y figure (color math) serait encore dessine par-dessus -> vide
+			if(hdSubBuffer) {
+				for(uint32_t y = 0; y < cropHeight; y++) {
+					const size_t rowOff = (size_t)(y + srcY) * _baseFrameInfo.Width + srcX;
+					for(uint32_t x = 0; x < cropWidth; x++) {
+						SnesHdPixelData& p = hdSubBuffer[rowOff + x];
+						if(p.IsSprite && p.OamIndex < 128 && sprHide[p.OamIndex]) p = SnesHdPixelData();
+					}
+				}
+			}
+			// pixels des sprites retires -> sol : pixel Mode 7 voisin de la meme ligne (coordonnees de carte recalees), couleur SD inchangee
+			for(uint32_t y = 0; y < cropHeight; y++) {
+				const size_t rowOff = (size_t)(y + srcY) * _baseFrameInfo.Width + srcX;
+				for(uint32_t x = 0; x < cropWidth; x++) {
+					SnesHdPixelData& p = hdBuffer[rowOff + x];
+					if(!p.IsSprite || p.OamIndex >= 128 || !sprHide[p.OamIndex]) continue;
+					int nbx = -1;
+					for(int d = 1; d < (int)cropWidth && nbx < 0; d++) {
+						const int xl = (int)x - d, xr = (int)x + d;
+						if(xl >= 0) { const SnesHdPixelData& q = hdBuffer[rowOff + xl]; if(!q.IsSprite && q.IsMode7) nbx = xl; }
+						if(nbx < 0 && xr < (int)cropWidth) { const SnesHdPixelData& q = hdBuffer[rowOff + xr]; if(!q.IsSprite && q.IsMode7) nbx = xr; }
+					}
+					const uint16_t sd = ppuOutputBuffer[rowOff + x];
+					if(nbx >= 0) {
+						const SnesHdPixelData& q = hdBuffer[rowOff + nbx];
+						SnesHdPixelData np = q;
+						np.M7XValue = q.M7XValue + q.M7A * ((int)x - nbx);
+						np.M7YValue = q.M7YValue + q.M7C * ((int)x - nbx);
+						np.BaseColor = sd; // pas de teinte par le color math (couleur SD du sprite = couleur de base)
+						p = np;
+					} else {
+						p = SnesHdPixelData();
+						p.BaseColor = sd;
+					}
+				}
+			}
+		}
+	}
+
+	// ====================================================================
 	// MODE 7 HD - TILES INDIVIDUELLES (<m7tiles>) VISIBLES CETTE FRAME
 	// Carte Mode 7 = grille de 128 x 128 cases de 8x8 texels. On releve, a partir des pixels
 	// SNES ou la console affiche une tile HD (buffers main et sub), quelle tile occupe quelle
@@ -465,7 +669,8 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 		// carte complete de la PPU (toutes les cases, meme hors des pixels de l'ecran) : les cases au loin qu'aucun pixel SNES ne
 		// montre (une piece fait moins d'un pixel) etaient inconnues une image sur deux -> <m7relief>, <m7model>tile=, <m7light>tile=
 		// clignotaient. Les cases relevees a l'ecran gardent leur valeur ; les autres viennent de la VRAM.
-		if(!_framePack->Mode7Maps.empty()) {
+		{
+			// toutes les cases : aussi celles dont la tile n'a pas d'image HD (<m7model>tile=, <m7light>tile=, <m7relief> sans <m7tiles>)
 			const uint32_t* cells = console->GetPpu()->GetMode7CellHashes();
 			if(cells) {
 				for(size_t c = 0; c < 128 * 128; c++) {
@@ -473,10 +678,11 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 					auto it = imgByHash.find(cells[c]);
 					SnesHdMode7Image* img;
 					if(it != imgByHash.end()) img = it->second;
-					else { img = _framePack->GetMode7Image(cells[c]); BuildMode7TileMips(img); imgByHash[cells[c]] = img; }
-					if(!img || img->TileMips.empty()) continue;
+					else { img = _framePack->Mode7Maps.empty() ? nullptr : _framePack->GetMode7Image(cells[c]); if(img) BuildMode7TileMips(img); imgByHash[cells[c]] = img; }
 					if(m7CellTile.empty()) { m7CellTile.assign(128 * 128, nullptr); m7CellHash.assign(128 * 128, 0); }
-					m7CellTile[c] = img; m7CellHash[c] = cells[c];
+					m7CellHash[c] = cells[c];
+					if(!img || img->TileMips.empty()) continue;
+					m7CellTile[c] = img;
 					anyM7Cell = true;
 				}
 			}
@@ -985,6 +1191,8 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 				const float oy = md.World ? md.FitGround : (md.KeepOrigin ? 0.0f : mesh.MinY);
 				const float oz = md.World ? md.FitCz : (md.KeepOrigin ? 0.0f : (mesh.MinZ + mesh.MaxZ) * 0.5f);
 				const float t = mdTime + md.TimeOffset;
+				float sprYaw = 0.0f; // <m7model>sprite= : cap du kart (degres, meme convention que rotation=)
+				float sprScaleMul = 1.0f; // <m7model>sprite=,fit=sprite : echelle de cette instance (hauteur du sprite)
 				auto place = [&](double u0, double v0) {
 					// --- mouvement : trajet, cap, rotation continue, flottement, balancement ---
 					float pu = 0, pv = 0, ph = 0, du = 0, dv = 1;
@@ -992,7 +1200,7 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 					if(onPath) md.EvalPath(t, pu, pv, ph, du, dv);
 					double bu = onPath ? (md.OnTile ? u0 + pu : pu) : u0;
 					double bv = onPath ? (md.OnTile ? v0 + pv : pv) : v0;
-					float yawDeg = md.Rotation + md.Spin * t;
+					float yawDeg = md.Rotation + md.Spin * t + sprYaw;
 					if(onPath && md.PathOrient && (du != 0 || dv != 0)) yawDeg += std::atan2(-du, dv) / kDeg; // avant du modele (+z) dans le sens de la marche
 					const float roll = md.SwayAmp != 0 ? md.SwayAmp * kDeg * std::sin(6.2831853f * md.SwayFreq * t) : 0.0f;
 					const float bob = md.BobAmp != 0 ? md.BobAmp * std::sin(6.2831853f * md.BobFreq * t) : 0.0f;
@@ -1021,7 +1229,7 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 					}
 					const float hBase = md.Elevation + ph + bob;
 					// matrice : (u, v, h) = M x (x, y, z, 1)
-					const float s = md.Scale, cy = std::cos(yawDeg * kDeg), sy = std::sin(yawDeg * kDeg), cro = std::cos(roll), sro = std::sin(roll);
+					const float s = md.Scale * sprScaleMul, cy = std::cos(yawDeg * kDeg), sy = std::sin(yawDeg * kDeg), cro = std::cos(roll), sro = std::sin(roll);
 					float M[12] = {
 						s * cy * cro, -s * cy * sro, -s * sy, 0,
 						s * sy * cro, -s * sy * sro,  s * cy, 0,
@@ -1055,7 +1263,7 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 							// <m7model> pose dans le monde 3D : camera ajustee, eclairage par pixel, ombres recues ; ombre portee s'il est
 							// immobile (la carte d'ombre est gardee), sinon ombre douce a son pied (pas de carte refaite a chaque image)
 							gi.Pinhole = true; gi.Lit3D = true;
-							const bool still = md.Path.size() < 2 && md.Spin == 0.0f && md.BobAmp == 0.0f && md.SwayAmp == 0.0f && !(mesh.Rig && md.Anim >= 0);
+							const bool still = !md.OnSprite && md.Path.size() < 2 && md.Spin == 0.0f && md.BobAmp == 0.0f && md.SwayAmp == 0.0f && !(mesh.Rig && md.Anim >= 0);
 							gi.CastShadow = md.CastShadowMode == 1 || (md.CastShadowMode == 2 && still);
 							if(!gi.CastShadow && md.CastShadowMode != 0) {
 								gi.BlobU = (float)(U0 - zn.Cx); gi.BlobV = (float)(V0 - zn.Cy);
@@ -1135,11 +1343,100 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 						dl.push_back(d);
 					}
 				};
-				if(md.OnTile) {
+				if(md.OnTile && !md.TileHashes.empty()) {
+					// tile=H1|H2|.. : cases voisines (8 directions) portant une de ces tiles = un bloc ; un modele au centre de chaque bloc
+					// (le meme bloc pose dans les 4 orientations sur la piste : une seule ligne avec les hashs des 4 versions)
+					if(m7CellHash.empty()) continue;
+					std::vector<std::pair<double, double>> blocks;
+					SnesHdM7TileBlocks(m7CellHash, md.TileHashes, md.TileBlock, blocks);
+					for(const auto& bc : blocks) place(bc.first, bc.second);
+				} else if(md.OnTile) {
 					if(m7CellHash.empty()) continue;
 					for(size_t c = 0; c < m7CellHash.size(); c++) {
 						if(m7CellHash[c] == md.TileHash) place((double)((c % 128) * 8 + 4), (double)((c / 128) * 8 + 4));
 					}
+				} else if(md.OnSprite) {
+					// un modele par groupe de sprites reconnu dans cette vue : point du sol sous le milieu du bas du groupe
+					const uint32_t frameS = _framePack->ScreenInfo.FrameNumber;
+					const bool pinW = worldInView && md.WorldMode && zn.HasPinW;
+					int nS = 0;
+					for(const SprGroup& g : sprGroups) {
+						if(g.Rule != (int)mi) continue;
+						const double fx = (g.BX0 + g.BX1) * 0.5, fy = g.BY1; // milieu du bas du dessin (pixels opaques des tiles HD)
+						if(fy < (double)zn.AreaY0 || fy > (double)(zn.AreaY1 + 2)) continue; // autre vue
+						double U = 0, V = 0;
+						if(pinW) {
+							// camera du monde 3D (meme projection que le modele) : D = focale x hauteur / (y - horizon)
+							const double den = fy - zn.HorizonW;
+							if(den < 0.5) continue;
+							const double D = zn.FocalW * zn.HeightW / den, L = (fx - zn.AxisXW) * D / zn.FocalW;
+							U = zn.CxW + zn.FxW * D + zn.RxW * L; V = zn.CyW + zn.FyW * D + zn.RyW * L;
+						} else if(!zn.Unproject(fx, std::min(fy, (double)zn.Y1 + 0.99), U, V)) {
+							continue;
+						}
+						// cap : suivi du groupe d'une image a l'autre (le plus proche, 64 texels au plus)
+						SnesHdM7ModelInfo::SprTrack* tr = nullptr;
+						double best = 64.0 * 64.0;
+						if(md.SprStatic) {
+							// objets immobiles proches les uns des autres (tuyaux) : rayon = 3 pixels SNES a cette distance, 16 a 64 texels
+							const double Dm = std::max(8.0, (U - zn.Cx) * zn.Fx + (V - zn.Cy) * zn.Fy);
+							const double f = (pinW ? zn.FocalW : zn.Focal) > 1.0 ? (pinW ? zn.FocalW : zn.Focal) : 128.0;
+							const double rr = std::clamp(3.0 * Dm / f, 16.0, 64.0);
+							best = rr * rr;
+						}
+						for(auto& k : md.SprTracks) {
+							if(frameS - k.Frame > 10) continue;
+							if(k.Frame == frameS) continue; // deja pris par un autre groupe de cette image
+							const double dd = (k.U - U) * (k.U - U) + (k.V - V) * (k.V - V);
+							if(dd < best) { best = dd; tr = &k; }
+						}
+						if(!tr) { md.SprTracks.push_back({}); tr = &md.SprTracks.back(); tr->RefU = U; tr->RefV = V; }
+						tr->U = U; tr->V = V; tr->Frame = frameS;
+						if(md.SprStatic) {
+							// objet immobile : moyenne des positions vues, ponderee par la proximite (un pixel SNES au loin = plusieurs texels)
+							const double Dd = std::max(8.0, (U - zn.Cx) * zn.Fx + (V - zn.Cy) * zn.Fy);
+							const double w = 1.0 / (Dd * Dd);
+							tr->SumW += w; tr->SumU += w * U; tr->SumV += w * V;
+							U = tr->SumU / tr->SumW; V = tr->SumV / tr->SumW;
+							tr->U = U; tr->V = V;
+						}
+						auto yawOf = [&](double du, double dv) { return (float)(std::atan2(-du, dv) / kDeg); }; // avant du modele (+z) vers (du, dv)
+						if(md.HeadingMode == 3) {
+							tr->Yaw = 0.0f; tr->HasYaw = true; // rotation= seule
+						} else if(md.HeadingMode == 1) {
+							tr->Yaw = yawOf(pinW ? zn.FxW : zn.Fx, pinW ? zn.FyW : zn.Fy); tr->HasYaw = true;
+						} else if(md.HeadingMode == 2) {
+							float hv = 0.0f;
+							if(_framePack->EvalWatchExpr(md.HeadingExpr, hv)) {
+								const double a = (double)hv / (double)md.HeadingUnit * 6.283185307179586; // boussole : 0 = nord (-v), quart de tour = est (+u)
+								tr->Yaw = yawOf(std::sin(a), -std::cos(a)); tr->HasYaw = true;
+							}
+						} else {
+							const double mu = U - tr->RefU, mv = V - tr->RefV;
+							if(mu * mu + mv * mv > 9.0) { // 3 texels parcourus : nouveau sens de marche, lisse
+								const float target = yawOf(mu, mv);
+								if(!tr->HasYaw) tr->Yaw = target;
+								else { float dlt = target - tr->Yaw; while(dlt > 180.0f) dlt -= 360.0f; while(dlt < -180.0f) dlt += 360.0f; tr->Yaw += dlt * 0.5f; }
+								tr->HasYaw = true; tr->RefU = U; tr->RefV = V;
+							}
+							if(!tr->HasYaw) { tr->Yaw = yawOf(pinW ? zn.FxW : zn.Fx, pinW ? zn.FyW : zn.Fy); } // a l'arret au depart : face a la camera
+						}
+						sprYaw = tr->Yaw;
+						if(md.SprFit) {
+							// taille = hauteur visible du sprite convertie en texels a cette distance (pixels SNES par texel au pied)
+							double ppt = 0.0;
+							if(pinW) ppt = (fy - zn.HorizonW) / zn.HeightW; // focale / D
+							else ppt = zn.InvAt(std::min(fy, (double)zn.Y1 + 0.99));
+							const float mh = (mesh.MaxY - mesh.MinY) * md.Scale;
+							if(ppt > 1e-6 && mh > 1e-6f) sprScaleMul = (float)((g.BY1 - g.BY0) / ppt) / mh;
+						}
+						place(U, V);
+						sprScaleMul = 1.0f;
+						nS++;
+					}
+					sprYaw = 0.0f;
+					md.SprTracks.erase(std::remove_if(md.SprTracks.begin(), md.SprTracks.end(), [&](const SnesHdM7ModelInfo::SprTrack& k) { return frameS - k.Frame > 60; }), md.SprTracks.end());
+					if(md.Debug && (frameS % 120) == 0) MessageManager::Log("[HD-M7SPRITE] " + md.File + ", vue " + std::to_string(vw + 1) + " : " + std::to_string(nS) + " sprite(s) remplace(s), " + std::to_string(md.SprTracks.size()) + " suivi(s)");
 				} else {
 					place(md.X, md.Y);
 				}
@@ -2299,7 +2596,8 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 			// CAPTURE DES SPRITES EN SECOND PLAN (CHEVAUCHEMENT / SPRITES PERDANTS)
 			if(hdBehindBuffer != nullptr) {
 				SnesHdPixelData hdBehindData = hdBehindBuffer[bufferOffset];
-				if(hdBehindData.Tile != nullptr && !hdBehindData.Tile->HdTileData.empty()) {
+				if(hdBehindData.Tile != nullptr && !hdBehindData.Tile->HdTileData.empty() &&
+				   !(anySprHide && hdBehindData.OamIndex < 128 && sprHide[hdBehindData.OamIndex])) {
 					int visualX = hdBehindData.HFlip ? (7 - hdBehindData.TileX) : hdBehindData.TileX;
 					int visualY = hdBehindData.VFlip ? (7 - hdBehindData.TileY) : hdBehindData.TileY;
 
@@ -2379,6 +2677,7 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 
 		for(const auto& spr : _framePack->ActiveSpritesQueues[hdReadIndex]) {
 			if(spr.HdTile == nullptr || spr.HdTile->HdTileData.empty()) continue;
+			if(anySprHide && spr.OamIndex < 128 && sprHide[spr.OamIndex]) continue; // <m7model>sprite= : remplace par le modele
 
 			// Coordonnées exactes de la tuile 8x8 dans le repère de tilesToExpand
 			int tileStartX = spr.StartX + sprOffsetX;
@@ -3454,7 +3753,12 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 					d.Add = lt.Additive;
 					VL.Lights.push_back(d);
 				};
-				if(lt.OnTile) {
+				if(lt.OnTile && !lt.TileHashes.empty()) {
+					if(m7CellHash.empty()) continue;
+					std::vector<std::pair<double, double>> blocks;
+					SnesHdM7TileBlocks(m7CellHash, lt.TileHashes, lt.TileBlock, blocks);
+					for(const auto& bc : blocks) addLight(bc.first + lt.Dx, bc.second + lt.Dy, (float)(bc.first * 0.13 + bc.second * 0.29));
+				} else if(lt.OnTile) {
 					if(m7CellHash.empty()) continue;
 					for(size_t c = 0; c < m7CellHash.size(); c++) {
 						if(m7CellHash[c] == lt.TileHash) addLight((double)((c % 128) * 8 + 4) + lt.Dx, (double)((c / 128) * 8 + 4) + lt.Dy, (float)c * 0.37f);
