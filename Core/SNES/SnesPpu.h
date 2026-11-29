@@ -118,6 +118,10 @@ private:
 	SnesHdM7LineCapture _m7Capture[2][240] = {};
 	uint8_t _m7CapCur = 0;
 	uint8_t _m7CapReady = 1;
+	// HD PACK : hash de la tile de chaque case de la carte Mode 7 (128 x 128), releve une fois par frame (premiere ligne Mode 7) :
+	// le filtre connait ainsi toutes les cases, meme celles qu'aucun pixel SNES ne montre (pieces au loin, <m7relief>)
+	uint32_t _m7Cells[2][128 * 128] = {};
+	uint8_t _m7CellsOk[2] = { 0, 0 };
 	// Couleur de l'ecran principal AVANT color math, pour les pixels de la fenetre (double-bufferise :
 	// le filtre HD lit la frame figee pendant que le PPU remplit la suivante)
 	uint16_t _cwPreMathBuffers[2][256 * 240] = {};
@@ -355,6 +359,7 @@ public:
 	const uint8_t* GetCurrentSpritePriorities() const { return _readySpritePriorities; }
 	const uint16_t* GetColorWindowPreMathBuffer() const { return _readyCwPreMath; }
 	const SnesHdM7LineCapture* GetMode7LineCapture() const { return _m7Capture[_m7CapReady]; }
+	const uint32_t* GetMode7CellHashes() const { return _m7CellsOk[_m7CapReady] ? _m7Cells[_m7CapReady] : nullptr; }
 
 
 	void ScanSpritesForHdAdditions(SnesHdPackData* pack);

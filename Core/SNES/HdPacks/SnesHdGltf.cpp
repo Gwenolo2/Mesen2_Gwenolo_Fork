@@ -220,7 +220,7 @@ std::shared_ptr<SnesHdModelMesh> SnesHdLoadGltfModel(const std::string& rootFold
 		for(cgltf_size pi = 0; pi < nd.mesh->primitives_count; pi++) {
 			const cgltf_primitive& pr = nd.mesh->primitives[pi];
 			if(pr.type != cgltf_primitive_type_triangles) continue;
-			const cgltf_accessor *aPos = nullptr, *aNrm = nullptr, *aUv = nullptr, *aJ = nullptr, *aW = nullptr;
+			const cgltf_accessor *aPos = nullptr, *aNrm = nullptr, *aUv = nullptr, *aJ = nullptr, *aW = nullptr, *aCol = nullptr;
 			for(cgltf_size k = 0; k < pr.attributes_count; k++) {
 				const cgltf_attribute& at = pr.attributes[k];
 				if(at.type == cgltf_attribute_type_position) aPos = at.data;
@@ -228,12 +228,23 @@ std::shared_ptr<SnesHdModelMesh> SnesHdLoadGltfModel(const std::string& rootFold
 				else if(at.type == cgltf_attribute_type_texcoord && at.index == 0) aUv = at.data;
 				else if(at.type == cgltf_attribute_type_joints && at.index == 0) aJ = at.data;
 				else if(at.type == cgltf_attribute_type_weights && at.index == 0) aW = at.data;
+				else if(at.type == cgltf_attribute_type_color && at.index == 0) aCol = at.data; // couleurs par sommet (modeles sans texture)
 			}
 			if(!aPos) continue;
 			const int matIndex = pr.material ? (int)(pr.material - data->materials) + 1 : 0;
+			// nom de l'objet (noeud, sinon maillage) : <m7world> exclude=
+			uint16_t objIdx = 0;
+			{
+				const char* nm = nd.name ? nd.name : (nd.mesh->name ? nd.mesh->name : nullptr);
+				if(nm && *nm) {
+					auto itN = std::find(mesh->ObjNames.begin(), mesh->ObjNames.end(), std::string(nm));
+					if(itN != mesh->ObjNames.end()) objIdx = (uint16_t)(itN - mesh->ObjNames.begin());
+					else if(mesh->ObjNames.size() < 65535) { objIdx = (uint16_t)mesh->ObjNames.size(); mesh->ObjNames.push_back(nm); }
+				}
+			}
 			const cgltf_size count = pr.indices ? pr.indices->count : aPos->count;
 			for(cgltf_size t = 0; t + 2 < count; t += 3) {
-				SnesHdModelTri tri; tri.Mat = matIndex;
+				SnesHdModelTri tri; tri.Mat = matIndex; tri.Obj = objIdx;
 				bool okTri = true;
 				for(int c = 0; c < 3; c++) {
 					cgltf_size vi = pr.indices ? cgltf_accessor_read_index(pr.indices, t + c) : t + c;
@@ -242,6 +253,13 @@ std::shared_ptr<SnesHdModelMesh> SnesHdLoadGltfModel(const std::string& rootFold
 					cgltf_accessor_read_float(aPos, vi, p, 3);
 					if(aNrm) cgltf_accessor_read_float(aNrm, vi, n, 3);
 					if(aUv) cgltf_accessor_read_float(aUv, vi, uv, 2);
+					if(aCol) {
+						// glTF : couleurs lineaires (vec3 / vec4, flottant ou entier normalise) -> sRGB comme les textures
+						float cc[4] = { 1, 1, 1, 1 };
+						cgltf_accessor_read_float(aCol, vi, cc, aCol->type == cgltf_type_vec3 ? 3 : 4);
+						for(int a = 0; a < 3; a++) tri.Col[c][a] = std::pow(std::clamp(cc[a], 0.0f, 1.0f), 1.0f / 2.2f);
+						tri.Col[c][3] = std::clamp(cc[3], 0.0f, 1.0f);
+					}
 					if(!needRig) {
 						// modele statique : on "cuit" la transformation du noeud dans les sommets
 						float q[3], m[3];

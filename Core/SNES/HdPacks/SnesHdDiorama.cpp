@@ -27,6 +27,7 @@
 #include "Shared/HdDayNight.h"
 #include "Shared/KeyManager.h"
 #include "Shared/MessageManager.h"
+#include "SNES/HdPacks/SnesHdGpu.h"
 
 struct SnesHdDioRuntime
 {
@@ -1883,4 +1884,72 @@ void SnesHdDioPost(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFr
 	if(nBands > 1) f.Pool->Run(nBands, [&](int b) { band(b); });
 	else band(0);
 	if(!rt.Logged[13]) { rt.Logged[13] = true; MessageManager::Log("[HD-SNES-DIORAMA] <DayNight> actif en rendu 2D (zindex " + std::to_string(zMax) + ")"); }
+}
+
+
+// <m7skybox> (doc 10) : derniere regle vraie de <m7skybox> (format <DioramaSkybox>) ; images decodees ; cube en une image
+// (croix 4:3 / 3:4, bande 6:1 / 1:6) decoupe en 6 faces carrees (gauche, devant, droite, derriere, haut, bas) ; cap cumule.
+bool SnesHdM7SkyPrepare(SnesHdPackData& pack, SnesHdGpuSky& out)
+{
+	out = SnesHdGpuSky();
+	if(!pack.Dio || pack.Dio->M7Sky.DioramaSkyboxRules.empty()) return false;
+	const HdDioramaSkyboxRule* r = nullptr;
+	for(const HdDioramaSkyboxRule& q : pack.Dio->M7Sky.DioramaSkyboxRules) { if(CondsOk(q.Conditions)) r = &q; }
+	if(!r) return false;
+	static const HdDioramaSkyboxRule* s_last = nullptr;
+	static float s_yaw = 0.0f;
+	static std::unordered_map<const void*, std::vector<uint32_t>> s_faces; // cube en une image : 6 faces a la suite
+	if(r != s_last) { s_last = r; s_yaw = 0.0f; }
+	s_yaw = std::fmod(s_yaw + r->SpeedX, 360.0f);
+	out.YawDeg = s_yaw; out.PitchDeg = r->HasOffset ? r->PitchOffset : 0.0f;
+	out.Key = r;
+	auto rgb = [](uint32_t c, float* o) { o[0] = ((c >> 16) & 0xFF) / 255.0f; o[1] = ((c >> 8) & 0xFF) / 255.0f; o[2] = (c & 0xFF) / 255.0f; };
+	auto ready = [](HdPackBitmapInfo* b) { if(!b) return false; b->Init(); return b->Width > 0 && b->Height > 0 && b->PixelData.size() >= (size_t)b->Width * b->Height; };
+	if(r->Mode == 1) { out.Mode = 1; rgb(r->Top, out.Top); rgb(r->Bottom, out.Bottom); return true; }
+	if(r->Mode == 2 || r->Mode == 3) {
+		if(!ready(r->Image)) return false;
+		out.Mode = r->Mode; out.Pix = r->Image->PixelData.data(); out.W = r->Image->Width; out.H = r->Image->Height;
+		return true;
+	}
+	if(r->Mode == 4) {
+		if(r->Faces[0]) { // 6 fichiers
+			uint32_t fs = 0;
+			for(int k = 0; k < 6; k++) {
+				if(!ready(r->Faces[k]) || r->Faces[k]->Width != r->Faces[k]->Height || (k && r->Faces[k]->Width != fs)) {
+					static bool warned = false;
+					if(!warned) { warned = true; MessageManager::Log("[HD-M7SKY] cube : les 6 faces doivent etre carrees et de meme taille, ciel ignore."); }
+					return false;
+				}
+				fs = r->Faces[k]->Width; out.Face[k] = r->Faces[k]->PixelData.data();
+			}
+			out.Mode = 4; out.FaceSize = fs;
+			return true;
+		}
+		if(!ready(r->Image)) return false;
+		std::vector<uint32_t>& fv = s_faces[r];
+		const uint32_t W = r->Image->Width, H = r->Image->Height;
+		uint32_t fs = 0; int ox[6], oy[6];
+		if(W * 3 == H * 4) { fs = W / 4; const int x[6] = { 0, 1, 2, 3, 1, 1 }, y[6] = { 1, 1, 1, 1, 0, 2 }; for(int k = 0; k < 6; k++) { ox[k] = x[k]; oy[k] = y[k]; } }
+		else if(W * 4 == H * 3) { fs = W / 3; const int x[6] = { 0, 1, 2, 1, 1, 1 }, y[6] = { 1, 1, 1, 3, 0, 2 }; for(int k = 0; k < 6; k++) { ox[k] = x[k]; oy[k] = y[k]; } }
+		else if(W == H * 6) { fs = H; for(int k = 0; k < 6; k++) { ox[k] = k; oy[k] = 0; } }
+		else if(H == W * 6) { fs = W; for(int k = 0; k < 6; k++) { ox[k] = 0; oy[k] = k; } }
+		if(!fs) {
+			static bool warned2 = false;
+			if(!warned2) { warned2 = true; MessageManager::Log("[HD-M7SKY] cube : image en croix 4:3 / 3:4 ou en bande 6:1 / 1:6 attendue, ciel ignore."); }
+			return false;
+		}
+		if(fv.size() != (size_t)fs * fs * 6) {
+			fv.assign((size_t)fs * fs * 6, 0u);
+			for(int k = 0; k < 6; k++) {
+				for(uint32_t y = 0; y < fs; y++) {
+					const uint32_t* srow = r->Image->PixelData.data() + (size_t)(oy[k] * fs + y) * W + (size_t)ox[k] * fs;
+					std::copy(srow, srow + fs, fv.data() + ((size_t)k * fs + y) * fs);
+				}
+			}
+		}
+		for(int k = 0; k < 6; k++) out.Face[k] = fv.data() + (size_t)k * fs * fs;
+		out.Mode = 4; out.FaceSize = fs;
+		return true;
+	}
+	return false;
 }

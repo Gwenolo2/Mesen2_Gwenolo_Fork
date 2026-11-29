@@ -241,6 +241,7 @@ static std::shared_ptr<SnesHdModelMesh> LoadObjModel(const std::string& rootFold
 	std::stringstream ss(std::string(raw.begin(), raw.end()));
 	std::string line;
 	int curMat = 0;
+	uint16_t curObj = 0; // "o" / "g" : nom de l'objet (<m7world> exclude=)
 	bool first = true;
 	while(std::getline(ss, line)) {
 		if(line.empty() || line[0] == '#') continue;
@@ -253,6 +254,14 @@ static std::shared_ptr<SnesHdModelMesh> LoadObjModel(const std::string& rootFold
 			std::array<float, 2> t = { 0, 0 }; ls >> t[0] >> t[1]; uvs.push_back(t);
 		} else if(k == "vn") {
 			std::array<float, 3> n = { 0, 1, 0 }; ls >> n[0] >> n[1] >> n[2]; nrm.push_back(n);
+		} else if(k == "o" || k == "g") {
+			const std::string nm = restOf(line, 1);
+			if(nm.empty()) curObj = 0;
+			else {
+				auto itN = std::find(mesh->ObjNames.begin(), mesh->ObjNames.end(), nm);
+				if(itN != mesh->ObjNames.end()) curObj = (uint16_t)(itN - mesh->ObjNames.begin());
+				else if(mesh->ObjNames.size() < 65535) { curObj = (uint16_t)mesh->ObjNames.size(); mesh->ObjNames.push_back(nm); }
+			}
 		} else if(k == "mtllib") {
 			loadMtl(restOf(line, 6));
 		} else if(k == "usemtl") {
@@ -280,7 +289,7 @@ static std::shared_ptr<SnesHdModelMesh> LoadObjModel(const std::string& rootFold
 			}
 			for(size_t i = 1; i + 1 < poly.size(); i++) {
 				const Corner cs[3] = { poly[0], poly[i], poly[i + 1] };
-				SnesHdModelTri t; t.Mat = curMat;
+				SnesHdModelTri t; t.Mat = curMat; t.Obj = curObj;
 				for(int j = 0; j < 3; j++) {
 					for(int a = 0; a < 3; a++) t.P[j][a] = pos[cs[j].p][a];
 					t.UV[j][0] = cs[j].t >= 0 ? uvs[cs[j].t][0] : 0.0f;
@@ -2651,6 +2660,8 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 						else if(k == "elevation") md->Elevation = std::stof(v);
 						else if(k == "ambient" || k == "light") md->Ambient = std::clamp(std::stof(v), 0.0f, 1.0f);
 						else if(k == "origin") md->KeepOrigin = (StringUtilities::ToLower(v) == "obj");
+						else if(k == "world") { const std::string m = StringUtilities::ToLower(v); md->WorldMode = !(m == "off" || m == "0" || m == "false"); }
+						else if(k == "castshadow") { const std::string m = StringUtilities::ToLower(v); md->CastShadowMode = (m == "on" || m == "1" || m == "true") ? 1 : ((m == "off" || m == "0" || m == "false") ? 0 : 2); }
 						else if(k == "x") md->X = std::stof(v);
 						else if(k == "y") md->Y = std::stof(v);
 					} catch(...) {}
@@ -2694,6 +2705,227 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 					outData->M7Models.push_back(std::move(md));
 				}
 			}
+		}
+
+		/// PARSING <m7world> : monde 3D complet (circuit) pose sur la carte Mode 7, vu par la camera du jeu (doc 59, etape 4a)
+		// [conditions]<m7world>modele.obj|.glb,HASH_CARTE|*[,x=512][,y=512][,size=1024|scale=..][,rotation=0][,mirror=x|z|xz]
+		//                     [,elevation=0][,ambient=0.6][,exclude=Nom1|Nom2*|*kart*][,worldx=$expr,worldy=$expr][,debug=on]
+		// worldx / worldy (carte en streaming, F-Zero) : position du joueur dans le monde (RAM) ; x / y sont alors en texels du monde.
+		// Centre de la boite du modele (x, z) en (x, y) de la carte (texels) ; y = 0 du modele au niveau du sol ; size = texels occupes
+		// par le plus grand cote (x ou z) ; exclude = objets retires (noms "o" / "g" de l'OBJ ou noeuds glTF, * = n'importe quoi).
+		else if(lineContent.substr(0, 9) == "<m7world>") {
+			std::vector<std::string> tokens = StringUtilities::Split(lineContent.substr(9), ',');
+			if(tokens.size() < 2) {
+				MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : il faut modele.obj|.glb,HASH_CARTE|*[,options].");
+			} else {
+				auto md = std::make_unique<SnesHdM7ModelInfo>();
+				md->Conditions = currentConditions;
+				md->File = NormalizePath(StringUtilities::Trim(tokens[0]));
+				md->World = true; md->X = 512.0f; md->Y = 512.0f; md->Ambient = 0.6f; md->Anim = -1;
+				float wantSize = 1024.0f, wantX = 0.0f, wantY = 0.0f;
+				bool hasScale = false, hasGround = false;
+				float groundVal = 0.0f;
+				std::vector<std::string> excl, fitPat;
+				for(size_t t = 1; t < tokens.size(); t++) {
+					std::string tok = StringUtilities::Trim(tokens[t]);
+					size_t eq = tok.find('=');
+					if(eq == std::string::npos) { if(t == 1) SnesHdParseMaps(tok, md->AnyMap, md->MapHash, md->MapHashes); continue; }
+					const std::string k = StringUtilities::ToLower(StringUtilities::Trim(tok.substr(0, eq))), v = StringUtilities::Trim(tok.substr(eq + 1));
+					try {
+						if(k == "x") md->X = std::stof(v);
+						else if(k == "y") md->Y = std::stof(v);
+						else if(k == "size" || k == "taille") wantSize = std::stof(v);
+						else if(k == "sizex") wantX = std::stof(v);
+						else if(k == "sizey") wantY = std::stof(v);
+						else if(k == "fit" || k == "cadre") { for(std::string& e : StringUtilities::Split(v, '|')) { e = StringUtilities::ToLower(StringUtilities::Trim(e)); if(!e.empty()) fitPat.push_back(e); } }
+						else if(k == "ground" || k == "sol") { groundVal = std::stof(v); hasGround = true; }
+						else if(k == "proj" || k == "projection") md->Pinhole = StringUtilities::ToLower(v) != "table";
+						else if(k == "floor" || k == "sol7") { const std::string m = StringUtilities::ToLower(v); md->FloorOff = (m == "off" || m == "0" || m == "false"); }
+						else if(k == "m7tiles") { const std::string m = StringUtilities::ToLower(v); md->TilesOff = (m == "off" || m == "0" || m == "false"); }
+						else if(k == "floorcolor") { std::string h = v; if(!h.empty() && h[0] == '#') h = h.substr(1); md->FloorColor = (uint32_t)std::stoul(h, nullptr, 16) & 0xFFFFFFu; }
+						else if(k == "lighting" || k == "eclairage") { const std::string m = StringUtilities::ToLower(v); md->Lit3D = !(m == "off" || m == "0" || m == "false"); }
+						else if(k == "shadow" || k == "ombre") { const std::string m = StringUtilities::ToLower(v); md->SunShadow = !(m == "off" || m == "0" || m == "false"); }
+						else if(k == "shadowopacity") md->ShadowOp = std::clamp(std::stof(v), 0.0f, 1.0f);
+						else if(k == "spriteshadow") { const std::string m = StringUtilities::ToLower(v); md->SpriteShadow = !(m == "off" || m == "0" || m == "false"); }
+						else if(k == "spriteshadowopacity") md->SpriteShadowOp = std::clamp(std::stof(v), 0.0f, 1.0f);
+						else if(k == "distance" || k == "drawdistance") { const std::string m = StringUtilities::ToLower(v); md->DrawDist = (m == "far" || m == "auto" || m == "game") ? 0.0f : std::max(0.0f, (float)atof(v.c_str())); }
+						else if(k == "stabilize" || k == "stabiliser") { const std::string m = StringUtilities::ToLower(v); md->Stabilize = (m == "off" || m == "0" || m == "false") ? 0 : ((m == "auto") ? 2 : 1); }
+						else if(k == "scale" || k == "echelle") { md->Scale = std::stof(v); hasScale = true; }
+						else if(k == "rotation") md->Rotation = std::stof(v);
+						else if(k == "elevation") md->Elevation = std::stof(v);
+						else if(k == "ambient" || k == "light") md->Ambient = std::clamp(std::stof(v), 0.0f, 1.0f);
+						else if(k == "map") SnesHdParseMaps(v, md->AnyMap, md->MapHash, md->MapHashes);
+						else if(k == "mirror" || k == "miroir") { const std::string m = StringUtilities::ToLower(v); md->MirrorX = m.find('x') != std::string::npos; md->MirrorZ = m.find('z') != std::string::npos; }
+						else if(k == "worldx" || k == "worldy") {
+							std::string err;
+							if(!HdWatchExpr::Parse(v, outData->WatchedVars, k == "worldx" ? md->WorldX : md->WorldY, err))
+								MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : " + k + " : " + err + " (declarer le <watchMemoryAddress> avant), option ignoree.");
+						}
+						else if(k == "debug") { const std::string m = StringUtilities::ToLower(v); md->Debug = (m == "on" || m == "1" || m == "true"); }
+						else if(k == "exclude" || k == "exclure") { for(std::string& e : StringUtilities::Split(v, '|')) { e = StringUtilities::ToLower(StringUtilities::Trim(e)); if(!e.empty()) excl.push_back(e); } }
+						else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : option inconnue : " + k);
+					} catch(...) { MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : valeur invalide : " + tok); }
+				}
+				std::shared_ptr<SnesHdModelMesh> src;
+				auto itMesh = loadedModels.find(md->File);
+				if(itMesh != loadedModels.end()) src = itMesh->second;
+				else {
+					std::string ext = StringUtilities::ToLower(md->File.size() >= 4 ? md->File.substr(md->File.size() - 4) : std::string());
+					if(ext == ".glb" || ext == "gltf") src = SnesHdLoadGltfModel(rootFolder, md->File, outData->ImageFileData, loadedBitmaps, lineLocation);
+					else src = LoadObjModel(rootFolder, md->File, outData, loadedBitmaps, lineLocation);
+					loadedModels[md->File] = src;
+				}
+				if(src) {
+					// liste des objets (pour choisir exclude= / fit=) : nom, materiau, boite en unites du modele (x, hauteur y, z)
+					{
+						const size_t no = src->ObjNames.size();
+						std::vector<float> bb(no * 6, 0.0f); std::vector<int> cnt(no, 0), mat0(no, -1);
+						for(const SnesHdModelTri& tr : src->Tris) {
+							const size_t o = tr.Obj < no ? tr.Obj : 0;
+							if(mat0[o] < 0) mat0[o] = tr.Mat;
+							for(int j = 0; j < 3; j++) for(int a = 0; a < 3; a++) {
+								float& mn = bb[o * 6 + a]; float& mx = bb[o * 6 + 3 + a];
+								if(cnt[o] == 0 && j == 0) { mn = mx = tr.P[j][a]; }
+								mn = std::min(mn, tr.P[j][a]); mx = std::max(mx, tr.P[j][a]);
+							}
+							cnt[o]++;
+						}
+						std::string list;
+						for(size_t o = 0; o < no; o++) {
+							if(!cnt[o]) continue;
+							char b[220];
+							const std::string mn = (mat0[o] >= 0 && (size_t)mat0[o] < src->Mats.size()) ? src->Mats[(size_t)mat0[o]].Name : std::string();
+							snprintf(b, sizeof(b), "%s%s [%s] %d tri, x %.1f a %.1f, hauteur %.1f a %.1f, z %.1f a %.1f", list.empty() ? "" : " ; ",
+								o ? src->ObjNames[o].c_str() : "(sans nom)", mn.c_str(), cnt[o], bb[o * 6], bb[o * 6 + 3], bb[o * 6 + 1], bb[o * 6 + 4], bb[o * 6 + 2], bb[o * 6 + 5]);
+							list += b;
+							if(list.size() > 3000) { list += " ; ..."; break; }
+						}
+						MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> " + md->File + " : objets : " + list);
+					}
+					auto glob = [](const std::string& pat, const std::string& txt) {
+						size_t p = 0, t = 0, star = std::string::npos, mark = 0;
+						while(t < txt.size()) {
+							if(p < pat.size() && (pat[p] == '?' || pat[p] == txt[t])) { p++; t++; }
+							else if(p < pat.size() && pat[p] == '*') { star = p++; mark = t; }
+							else if(star != std::string::npos) { p = star + 1; t = ++mark; }
+							else return false;
+						}
+						while(p < pat.size() && pat[p] == '*') p++;
+						return p == pat.size();
+					};
+					std::shared_ptr<SnesHdModelMesh> mesh = src;
+					if(!excl.empty()) {
+						std::vector<char> drop(src->ObjNames.size(), 0);
+						int nDrop = 0;
+						for(size_t n = 1; n < src->ObjNames.size(); n++) {
+							const std::string ln = StringUtilities::ToLower(src->ObjNames[n]);
+							for(const std::string& e : excl) { if(glob(e, ln)) { drop[n] = 1; nDrop++; break; } }
+						}
+						mesh = std::make_shared<SnesHdModelMesh>(*src);
+						mesh->Tris.clear();
+						bool first = true;
+						for(const SnesHdModelTri& tr : src->Tris) {
+							if(tr.Obj < drop.size() && drop[tr.Obj]) continue;
+							mesh->Tris.push_back(tr);
+							for(int j = 0; j < 3; j++) {
+								if(first) { mesh->MinX = mesh->MaxX = tr.P[j][0]; mesh->MinY = mesh->MaxY = tr.P[j][1]; mesh->MinZ = mesh->MaxZ = tr.P[j][2]; first = false; }
+								mesh->MinX = std::min(mesh->MinX, tr.P[j][0]); mesh->MaxX = std::max(mesh->MaxX, tr.P[j][0]);
+								mesh->MinY = std::min(mesh->MinY, tr.P[j][1]); mesh->MaxY = std::max(mesh->MaxY, tr.P[j][1]);
+								mesh->MinZ = std::min(mesh->MinZ, tr.P[j][2]); mesh->MaxZ = std::max(mesh->MaxZ, tr.P[j][2]);
+							}
+						}
+						MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : " + std::to_string(nDrop) + " objet(s) exclu(s), " + std::to_string(src->Tris.size() - mesh->Tris.size()) + " triangle(s) retire(s).");
+						if(mesh->Tris.empty()) mesh = nullptr;
+					}
+					if(mesh) {
+						// cadre : boite des objets fit= (ex. la cloture), sinon de tout le modele ; sol = bas du cadre si fit=, sinon y = 0
+						float fx0 = mesh->MinX, fx1 = mesh->MaxX, fz0 = mesh->MinZ, fz1 = mesh->MaxZ, fy0 = 0.0f;
+						if(!fitPat.empty()) {
+							std::vector<char> isFit(mesh->ObjNames.size(), 0);
+							for(size_t n = 1; n < mesh->ObjNames.size(); n++) {
+								const std::string ln = StringUtilities::ToLower(mesh->ObjNames[n]);
+								for(const std::string& e : fitPat) { if(glob(e, ln)) { isFit[n] = 1; break; } }
+							}
+							bool any = false;
+							for(const SnesHdModelTri& tr : mesh->Tris) {
+								if(tr.Obj >= isFit.size() || !isFit[tr.Obj]) continue;
+								for(int j = 0; j < 3; j++) {
+									if(!any) { fx0 = fx1 = tr.P[j][0]; fz0 = fz1 = tr.P[j][2]; fy0 = tr.P[j][1]; any = true; }
+									fx0 = std::min(fx0, tr.P[j][0]); fx1 = std::max(fx1, tr.P[j][0]);
+									fz0 = std::min(fz0, tr.P[j][2]); fz1 = std::max(fz1, tr.P[j][2]);
+									fy0 = std::min(fy0, tr.P[j][1]);
+								}
+							}
+							if(!any) { MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : fit= ne designe aucun objet, cadre = tout le modele."); fx0 = mesh->MinX; fx1 = mesh->MaxX; fz0 = mesh->MinZ; fz1 = mesh->MaxZ; fy0 = 0.0f; }
+						}
+						md->FitCx = (fx0 + fx1) * 0.5f; md->FitCz = (fz0 + fz1) * 0.5f;
+						md->FitGround = hasGround ? groundVal : fy0;
+						const float ext = std::max(fx1 - fx0, fz1 - fz0);
+						if(!hasScale && ext > 1e-6f) md->Scale = wantSize / ext;
+						// sizex= / sizey= : largeur (x) / profondeur (z) du cadre en texels, chacune a sa propre echelle (modele non carre)
+						if(wantX > 0.0f && fx1 - fx0 > 1e-6f) md->KX = (wantX / (fx1 - fx0)) / md->Scale;
+						if(wantY > 0.0f && fz1 - fz0 > 1e-6f) md->KZ = (wantY / (fz1 - fz0)) / md->Scale;
+						// Decoupage des grands triangles (cote > 16 texels) : la projection Mode 7 se fait par sommet ; un triangle qui couvre
+						// une grande partie de la carte a souvent un sommet au-dela de l'horizon ou derriere la camera et disparaitrait (ou
+						// serait mal place) en entier. Petits triangles : seuls les morceaux hors de la vue manquent.
+						const float maxEdge = 16.0f / std::max(md->Scale * std::max(md->KX, md->KZ), 1e-4f);
+						const float me2 = maxEdge * maxEdge;
+						auto e2 = [](const float* a, const float* b) { const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2]; return dx * dx + dy * dy + dz * dz; };
+						bool needSplit = false;
+						for(const SnesHdModelTri& tr : mesh->Tris) { if(e2(tr.P[0], tr.P[1]) > me2 || e2(tr.P[1], tr.P[2]) > me2 || e2(tr.P[2], tr.P[0]) > me2) { needSplit = true; break; } }
+						if(needSplit) {
+							auto out = std::make_shared<SnesHdModelMesh>(*mesh);
+							out->Tris.clear();
+							std::vector<SnesHdModelTri> stack(mesh->Tris.rbegin(), mesh->Tris.rend());
+							bool capped = false;
+							while(!stack.empty()) {
+								SnesHdModelTri tr = stack.back(); stack.pop_back();
+								const float l01 = e2(tr.P[0], tr.P[1]), l12 = e2(tr.P[1], tr.P[2]), l20 = e2(tr.P[2], tr.P[0]);
+								const float lm = std::max({ l01, l12, l20 });
+								if(lm <= me2 || out->Tris.size() + stack.size() > 600000) { if(lm > me2) capped = true; out->Tris.push_back(tr); continue; }
+								// coupe le plus long cote en son milieu : deux triangles
+								const int a = lm == l01 ? 0 : (lm == l12 ? 1 : 2), b = (a + 1) % 3, c = (a + 2) % 3;
+								SnesHdModelTri m = tr;
+								for(int k = 0; k < 3; k++) { m.P[0][k] = (tr.P[a][k] + tr.P[b][k]) * 0.5f; m.N[0][k] = (tr.N[a][k] + tr.N[b][k]) * 0.5f; }
+								for(int k = 0; k < 2; k++) m.UV[0][k] = (tr.UV[a][k] + tr.UV[b][k]) * 0.5f;
+								for(int k = 0; k < 4; k++) m.Col[0][k] = (tr.Col[a][k] + tr.Col[b][k]) * 0.5f;
+								SnesHdModelTri t1 = tr, t2 = tr; // t1 = (a, mid, c), t2 = (mid, b, c)
+								for(int k = 0; k < 3; k++) { t1.P[b][k] = m.P[0][k]; t1.N[b][k] = m.N[0][k]; t2.P[a][k] = m.P[0][k]; t2.N[a][k] = m.N[0][k]; }
+								for(int k = 0; k < 2; k++) { t1.UV[b][k] = m.UV[0][k]; t2.UV[a][k] = m.UV[0][k]; }
+								for(int k = 0; k < 4; k++) { t1.Col[b][k] = m.Col[0][k]; t2.Col[a][k] = m.Col[0][k]; }
+								stack.push_back(t2); stack.push_back(t1);
+							}
+							MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : grands triangles decoupes (cote <= 16 texels) : " + std::to_string(mesh->Tris.size()) + " -> " + std::to_string(out->Tris.size()) + " triangles" + (capped ? " (limite de 600000 atteinte)" : ""));
+							mesh = out;
+						}
+						md->Mesh = mesh;
+						md->BuildPath();
+						char b[256];
+						snprintf(b, sizeof(b), " : %d triangles ; cadre %.0f x %.0f texels (scale %.3f, x %.3f, z %.3f), centre %.0f,%.0f ; sol du modele y=%.2f ; hauteur %.0f a %.0f texels.",
+							(int)mesh->Tris.size(), (fx1 - fx0) * md->Scale * md->KX, (fz1 - fz0) * md->Scale * md->KZ, md->Scale, md->KX, md->KZ,
+							md->X, md->Y, md->FitGround, (mesh->MinY - md->FitGround) * md->Scale + md->Elevation, (mesh->MaxY - md->FitGround) * md->Scale + md->Elevation);
+						MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> " + md->File + b);
+						outData->M7Models.push_back(std::move(md));
+					} else {
+						MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : plus aucun triangle apres exclude=, ligne ignoree.");
+					}
+				}
+			}
+		}
+
+		/// PARSING <m7skybox> : ciel 3D derriere <m7world> (et les <m7model>), meme syntaxe que <DioramaSkybox> (doc 41) :
+		// [conditions]<m7skybox>color,skytop=RRGGBB,skybottom=RRGGBB | image.png[,vitesse] | pano,image.png[,vitesse] | cube,image.png | cube,left=..,front=..,right=..,back=..,top=..,bottom=..
+		//                      [,offset=degres] ; vitesse = degres par image (rotation du ciel)
+		else if(StringUtilities::ToLower(lineContent.substr(0, 10)) == "<m7skybox>") {
+			if(!outData->Dio) outData->Dio = std::make_shared<SnesHdDiorama>();
+			SnesHdDiorama& dio = *outData->Dio;
+			for(const auto& kv : conditionsByName) { if(!dio.ByName.count(kv.first)) dio.ByName[kv.first] = dio.MakeCond({ kv.second }); }
+			std::vector<HdPackCondition*> dconds;
+			if(!currentConditions.empty()) dconds.push_back(dio.MakeCond(currentConditions));
+			const size_t before = dio.M7Sky.DioramaSkyboxRules.size();
+			HdPackLoader::ParseForeignDioramaLine(rootFolder, "<DioramaSkybox>" + lineContent.substr(10), dconds, dio.ByName, dio.M7Sky);
+			if(dio.M7Sky.DioramaSkyboxRules.size() == before + 1) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7skybox> : ciel " + std::to_string(before + 1) + " enregistre (mode " + std::to_string(dio.M7Sky.DioramaSkyboxRules.back().Mode) + ").");
+			else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7skybox> refuse (voir la ligne [HDPack] precedente) : " + lineContent);
 		}
 
 		/// PARSING <m7CameraDebug> : reperes de controle de la camera Mode 7 reconstruite
@@ -4016,7 +4248,7 @@ else if(StringUtilities::ToLower(lineContent.substr(0, 11)) == "<2dtexture>") {
 		}
 		MessageManager::Log("[HD-SNES-DIORAMA] <DioramaDepth> : " + std::to_string(outData->Dio->Data.DioramaDepthGroups.size()) + " groupe(s), " + std::to_string(marked) + " tile(s) HD rattachee(s)" + (marked == 0 ? " (aucune : verifier les hash / palettes, ou les tiles doivent avoir une <tile> HD)" : ""));
 	}
-	if(outData->Dio) {
+	if(outData->Dio && (outData->DioRecord || outData->Dio->M7Sky.DioramaSkyboxRules.empty())) { // <m7skybox> seul : pas de diorama
 		MessageManager::Log(std::string("[HD-SNES-DIORAMA] chargement : <Diorama> ") + (outData->DioRecord ? "present" : "ABSENT (les autres balises diorama sont ignorees)") +
 			", " + std::to_string(outData->Dio->LayerRules.size()) + " <DioramaLayer>, " + std::to_string(outData->Dio->SpriteRules.size()) + " <DioramaSprites>, repere BG" + std::to_string(outData->Dio->RefBg + 1) +
 			(outData->Dio->RefX.Empty() && outData->Dio->RefY.Empty() ? "" : " (refx= / refy= en RAM)"));

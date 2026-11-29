@@ -58,6 +58,7 @@ struct SnesHdDioSpriteRule
 struct SnesHdDiorama
 {
 	HdPackData Data;                                          // regles diorama (format NES)
+	HdPackData M7Sky;                                         // <m7skybox> (Mode 7, <m7world>) : regles lues comme <DioramaSkybox>
 	std::vector<std::unique_ptr<SnesHdDioCondition>> Conds;   // adaptateurs (proprietaires)
 	std::unordered_map<std::string, HdPackCondition*> ByName; // conditions nommees, pour until= (etapes suivantes)
 	std::vector<SnesHdDioLayerRule> LayerRules;

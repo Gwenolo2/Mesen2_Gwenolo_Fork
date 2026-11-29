@@ -23,6 +23,7 @@ Référence complète : doc projet **20** (balises SNES), **29** (`29_schema_bal
 | `<m7relief>`, `<m7billboard>`, `<m7effect>`, `<m7liquidbackground>` | relief, panneaux, effets (glow, reflets, chaleur…), liquide | 07, 10, atelier `AtelierM7Effect.html` |
 | `<m7material>`, `<m7light>`, `<m7ambient>` | matériaux et lumières | 07, 11 |
 | `<m7model>` | modèles `.obj` / glTF dans le monde Mode 7 | 11 |
+| `<m7world>`, `<m7skybox>` | monde 3D complet (modèle glTF/OBJ) à la place de la texture Mode 7, caméra du jeu ; options `fit=`, `sizex/sizey=`, `floor=off`, `stabilize=`, `lighting=`, `shadow=`, `distance=` (texels, objets lointains affichés au-delà de la limite du jeu) ; ciel 3D | 10 |
 | `<m7CameraDebug>` | poteaux de contrôle de la caméra reconstruite | 10 |
 | `<gpu3d>` | moteur OpenGL (et condition `[gpu3d]`) | 11 |
 | `<3DParticles>` | particules dans le monde Mode 7 (`particles3d`, `stretch=`) | 10, atelier `Atelier3DParticles.html` |

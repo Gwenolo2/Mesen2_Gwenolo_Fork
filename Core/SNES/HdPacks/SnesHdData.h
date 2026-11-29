@@ -1166,9 +1166,11 @@ struct SnesHdModelTri
 	float P[3][3];   // positions (unites OBJ, Y vers le haut)
 	float UV[3][2];  // coordonnees de texture (v vers le haut, convention OBJ)
 	float N[3][3];   // normales (normale de la face si le fichier n'en a pas)
+	float Col[3][4] = { { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 } }; // couleur par sommet (glTF COLOR_0, sRGB), multipliee par le materiau
 	int Mat = 0;
 	uint8_t J[3][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };                 // glTF : emplacements (os)
 	float Wt[3][4] = { { 1, 0, 0, 0 }, { 1, 0, 0, 0 }, { 1, 0, 0, 0 } };                // glTF : poids
+	uint16_t Obj = 0; // objet d'origine (indice dans SnesHdModelMesh::ObjNames : "o" / "g" de l'OBJ, noeud glTF) ; <m7world> exclude=
 };
 
 // ---------------------------------------------------------
@@ -1332,6 +1334,7 @@ struct SnesHdModelMesh
 	std::vector<SnesHdModelMaterial> Mats;
 	float MinX = 0, MinY = 0, MinZ = 0, MaxX = 0, MaxY = 0, MaxZ = 0; // boite de la pose de repos
 	std::shared_ptr<SnesHdModelRig> Rig; // glTF anime / avec squelette (nullptr : statique, OBJ)
+	std::vector<std::string> ObjNames = { std::string() }; // noms des objets (0 = sans nom)
 };
 
 struct SnesHdM7ModelInfo
@@ -1349,6 +1352,32 @@ struct SnesHdM7ModelInfo
 	float Elevation = 0.0f;      // texels au-dessus du sol
 	float Ambient = 0.45f;       // eclairage : part ambiante (0 = tres contraste, 1 = plat)
 	bool KeepOrigin = false;     // false : la base du modele (centre, Y mini) est posee au sol en (x, y)
+	// <m7world> : monde 3D complet (circuit) : centre de la boite (x, z) en (X, Y), y = 0 du modele au niveau du sol, jamais estompe
+	// ni coupe a un rectangle (toute la zone Mode 7) ; MirrorX / MirrorZ : axe du modele retourne (modele exporte en miroir)
+	bool World = false;
+	bool MirrorX = false, MirrorZ = false;
+	// <m7model> dans une vue qui a un <m7world> actif : world=on (defaut) -> meme camera, meme eclairage et memes ombres que le monde ;
+	// castshadow= auto (defaut : ombre portee si le modele est immobile, sinon ombre douce au pied) | on | off
+	bool WorldMode = true; int CastShadowMode = 2;
+	// <m7world> eclaire par la carte graphique : lighting= (soleil de <m7ambient>, <m7light>), shadow= / shadowopacity= (ombres du soleil),
+	// spriteshadow= / spriteshadowopacity= (ombre douce sous les sprites poses au sol)
+	bool Lit3D = true, SunShadow = true, SpriteShadow = true;
+	// floor=off : la grosse texture Mode 7 (<m7img>, ou le sol SNES) n'est pas dessinee sous la vue du <m7world> ; floorcolor= : couleur
+	// a la place ; m7tiles=off : les <m7tiles> (bonus, pieces) non plus. Avec floor=off, les <m7tiles> restent visibles PAR-DESSUS le sol du modele
+	bool FloorOff = false, TilesOff = false; uint32_t FloorColor = 0x000000;
+	float ShadowOp = 0.6f, SpriteShadowOp = 0.45f;
+	float DrawDist = 0; // <m7world> distance= : distance d'affichage (texels depuis la camera) ; 0 = ligne Mode 7 la plus lointaine du jeu (defaut)
+	int Stabilize = 2; // <m7world> stabilize= : 0 off, 1 on (camera moyennee sur 2 images), 2 auto (defaut : seulement si le jeu alterne deux vues)
+	bool Pinhole = true; // <m7world> proj=pinhole (defaut) : camera ajustee, droites droites ; proj=table : table par ligne du jeu (comme le sol)
+	// Cadrage (fit=) : point du modele pose en (X, Y) au niveau du sol (centre de la boite des objets de reference, sol = leur bas) ;
+	// KX / KZ : echelle propre a l'axe x / z du modele (sizex= / sizey=), rapportee a Scale (1 = meme echelle)
+	float FitCx = 0, FitCz = 0, FitGround = 0;
+	float KX = 1.0f, KZ = 1.0f;
+	// Jeux a carte en streaming (F-Zero : la carte 1024 x 1024 n'est qu'une fenetre qui suit le joueur, texel = monde modulo 1024) :
+	// worldx= / worldy= : position du joueur (ou de la camera) dans le monde, lue en RAM ($expr) ; sert a trouver le bloc de 1024
+	// ou se trouve la camera. Sans : carte fixe (Mario Kart), x / y du modele en texels de la carte. debug=on : journal [HD-M7WORLD].
+	HdWatchExpr WorldX, WorldY;
+	bool Debug = false;
 	std::vector<SnesHdPackCondition*> Conditions;
 
 	// --- Animation glTF ---

@@ -670,6 +670,7 @@ bool SnesPpu::ProcessEndOfScanline(uint16_t &hClock) {
 			  memset(_colorWindowMask, 0, sizeof(_colorWindowMask));
 			  _m7CapCur = _m7CapReady ^ 1;
 			  memset(_m7Capture[_m7CapCur], 0, sizeof(_m7Capture[0]));
+			  _m7CellsOk[_m7CapCur] = 0;
 		  }
 
         // Update overclock timings once per frame
@@ -2366,6 +2367,12 @@ void SnesPpu::RenderTilemapMode7()
 			}
 			// Le Hash ne dépend QUE des pixels, exactement comme le Builder !
 			m7TileHashes[i] = CRC32::GetCRC(rawPixels, 64);
+		}
+		// carte complete des cases (une fois par frame) : tile de chaque case (octet bas de la VRAM) -> hash
+		if(!_m7CellsOk[_m7CapCur]) {
+			uint32_t* cells = _m7Cells[_m7CapCur];
+			for(int c = 0; c < 128 * 128; c++) cells[c] = m7TileHashes[(uint8_t)_vram[c]];
+			_m7CellsOk[_m7CapCur] = 1;
 		}
 
 	}

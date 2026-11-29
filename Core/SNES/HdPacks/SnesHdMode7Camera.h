@@ -45,6 +45,10 @@ struct SnesHdM7Zone
 	double Cx = 0, Cy = 0;  // position de la camera sur la carte (texels, non repliee)
 	double Fx = 0, Fy = -1; // direction du regard (unitaire)
 	double Rx = 1, Ry = 0;  // droite de l'ecran (unitaire)
+	// Stenope ajuste sur TOUTES les lignes de la zone (<m7world>) : le stenope du bas (16 lignes) est tres imprecis loin de la
+	// camera (extrapolation jusqu'a l'horizon) et fait trembler les objets lointains d'une image a l'autre
+	bool HasPinW = false;
+	double HorizonW = 0, FocalW = 0, HeightW = 0, AxisXW = 128, CxW = 0, CyW = 0, FxW = 0, FyW = -1, RxW = 1, RyW = 0;
 
 	int Count() const { return Y1 - Y0 + 1; }
 
@@ -228,6 +232,37 @@ inline void SnesHdBuildMode7Zones(const std::vector<SnesHdM7CamLine>& lines, dou
 					z.Cx = fa * fx + ra * rx;
 					z.Cy = fa * fy + ra * ry;
 					z.HasPinhole = z.Focal > 1.0 && z.Height > 0.0;
+				}
+				// stenope sur toute la zone : direction du regard = moyenne des normales des lignes, droite = perpendiculaire
+				// orientee comme les pas ; memes ajustements lineaires que ci-dessus, sur toutes les lignes (bras de levier maximal)
+				if(n >= 8) {
+					double wfx = 0, wfy = 0, wsx = 0, wsy = 0;
+					for(int i = 0; i < n; i++) {
+						wfx += z.Nx[i]; wfy += z.Ny[i];
+						const double m = std::sqrt(z.Sx[i] * z.Sx[i] + z.Sy[i] * z.Sy[i]);
+						wsx += z.Sx[i] / m; wsy += z.Sy[i] / m;
+					}
+					const double fm = std::sqrt(wfx * wfx + wfy * wfy);
+					if(fm > 1e-9) {
+						wfx /= fm; wfy /= fm;
+						double wrx = -wfy, wry = wfx;
+						if(wrx * wsx + wry * wsy < 0) { wrx = -wrx; wry = -wry; }
+						std::vector<double> ay(n), ai(n), am(n), af(n), ar(n);
+						for(int i = 0; i < n; i++) {
+							const double cx = z.Px[i] + z.Sx[i] * centerX, cy = z.Py[i] + z.Sy[i] * centerX;
+							ay[i] = (double)(z.Y0 + i); ai[i] = z.Inv[i]; am[i] = 1.0 / z.Inv[i];
+							af[i] = cx * wfx + cy * wfy; ar[i] = cx * wrx + cy * wry;
+						}
+						double a2, b2, fa2, fb2, ra2, rb2;
+						if(SnesHdM7LinFit(ay.data(), ai.data(), n, a2, b2) && b2 > 1e-6 &&
+							SnesHdM7LinFit(am.data(), af.data(), n, fa2, fb2) && fb2 > 1e-3 &&
+							SnesHdM7LinFit(am.data(), ar.data(), n, ra2, rb2)) {
+							z.HorizonW = -a2 / b2; z.HeightW = 1.0 / b2; z.FocalW = fb2; z.AxisXW = centerX - rb2;
+							z.FxW = wfx; z.FyW = wfy; z.RxW = wrx; z.RyW = wry;
+							z.CxW = fa2 * wfx + ra2 * wrx; z.CyW = fa2 * wfy + ra2 * wry;
+							z.HasPinW = z.FocalW > 1.0 && z.HeightW > 0.0;
+						}
+					}
 				}
 			}
 			zones.push_back(std::move(z));

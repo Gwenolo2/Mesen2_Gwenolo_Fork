@@ -48,3 +48,8 @@ SnesHdDioRuntimePtr SnesHdDioCreate();
 bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFrame& f);
 // Apres SnesHdDioRun (etape 3a) : <DayNight> en rendu 2D normal quand la scene n'a pas ete dessinee (diorama absent, coupe ou en echec)
 void SnesHdDioPost(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFrame& f, bool sceneDrawn);
+
+// <m7skybox> (doc 10) : ciel 3D derriere <m7world>, meme syntaxe que <DioramaSkybox>. Regle vraie de cette image, images pretes
+// (cube en une image decoupe en 6 faces), rotation cumulee ; faux = pas de ciel. Defini dans SnesHdDiorama.cpp.
+struct SnesHdGpuSky;
+bool SnesHdM7SkyPrepare(SnesHdPackData& pack, SnesHdGpuSky& out);
