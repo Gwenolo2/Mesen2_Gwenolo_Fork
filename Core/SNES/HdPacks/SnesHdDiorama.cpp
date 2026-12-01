@@ -824,7 +824,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		}
 		if(texAnim) glob = mix64(glob, f.FrameNumber); // texture animee : tout est refait a chaque image
 	}
-	const bool rowCacheOn = dio.RowCache && !dio.DebugLayers && sdH <= 240;
+	const bool rowCacheOn = dio.RowCache && !dio.DebugLayers && !dio.DebugRamp && sdH <= 240;
 	const bool globSame = rowCacheOn && glob == rt.GlobKey;
 	rt.GlobKey = glob;
 	if(!globSame) { for(int r = 0; r < 240; r++) rt.RowKeyOk[r] = false; } // aussi cache coupe : rien n'est repris a la reprise
@@ -1580,7 +1580,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 			// murs horizontaux, verticaux, angles et escaliers ; hors du groupe : hauteur du niveau du pixel
 			const size_t np = (size_t)w * hgt;
 			std::vector<int> comp(np, -1), q;
-			std::vector<float> dLo(np, 1e9f), dHi(np, 1e9f);
+			std::vector<float> dL[4] = { std::vector<float>(np, 1e9f), std::vector<float>(np, 1e9f), std::vector<float>(np, 1e9f), std::vector<float>(np, 1e9f) };
 			q.reserve(np);
 			for(int y = 0; y < hgt; y++) {
 				for(int x = 0; x < w; x++) {
@@ -1607,10 +1607,25 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 					}
 					if(hMax < hMin) { for(int c : pix) R[(size_t)c] = 0.0f; nComp++; continue; }
 					if(hMax - hMin < 0.5f) { for(int c : pix) R[(size_t)c] = hMax; nComp++; continue; }
-					const float mid = (hMin + hMax) * 0.5f;
-					// deux parcours en largeur depuis les pixels de la bande qui touchent un niveau haut / bas
-					for(int pass = 0; pass < 2; pass++) {
-						std::vector<float>& dist = pass == 0 ? dLo : dHi;
+					// niveaux distincts qui bordent la bande (4 au plus : le plus bas, le plus haut, puis les autres) : une bande peut toucher
+					// trois niveaux (mur exterieur entre l'etage du bas, l'etage du haut et un plafond) ; l'ancienne interpolation a deux niveaux
+					// tirait tout vers le plus bas et le plus haut (bosses, creux a la jonction de deux pentes)
+					float lvl[4]; int nLvl = 0;
+					lvl[nLvl++] = hMin; lvl[nLvl++] = hMax;
+					for(size_t k = 0; k < pix.size() && nLvl < 4; k++) {
+						const int c = pix[k], cx = c % w, cy = c / w;
+						const int nx[4] = { cx - 1, cx + 1, cx, cx }, ny[4] = { cy, cy, cy - 1, cy + 1 };
+						for(int d = 0; d < 4 && nLvl < 4; d++) {
+							float hv;
+							if(in(nx[d], ny[d]) || !levH(nx[d], ny[d], hv)) continue;
+							bool known = false;
+							for(int li = 0; li < nLvl; li++) known = known || std::fabs(lvl[li] - hv) < 0.5f;
+							if(!known) lvl[nLvl++] = hv;
+						}
+					}
+					// un parcours en largeur par niveau, depuis les pixels de la bande qui le touchent
+					for(int li = 0; li < nLvl; li++) {
+						std::vector<float>& dist = dL[li];
 						q.clear();
 						for(int c : pix) {
 							const int cx = c % w, cy = c / w;
@@ -1618,7 +1633,10 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 							for(int d = 0; d < 4; d++) {
 								float hv;
 								if(in(nx[d], ny[d]) || !levH(nx[d], ny[d], hv)) continue;
-								if((pass == 0) == (hv < mid)) { dist[(size_t)c] = 1.0f; q.push_back(c); break; }
+								// pixel voisin rattache au niveau le plus proche de sa hauteur
+								int best = 0;
+								for(int lj = 1; lj < nLvl; lj++) { if(std::fabs(lvl[lj] - hv) < std::fabs(lvl[best] - hv)) best = lj; }
+								if(best == li) { dist[(size_t)c] = 1.0f; q.push_back(c); break; }
 							}
 						}
 						for(size_t k = 0; k < q.size(); k++) {
@@ -1633,16 +1651,75 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 							}
 						}
 					}
+					// hauteur = moyenne des niveaux ponderee par l'inverse de la distance (a deux niveaux : meme formule qu'avant)
 					for(int c : pix) {
-						const float a = dLo[(size_t)c], b = dHi[(size_t)c];
-						float hv;
-						if(a >= 1e8f && b >= 1e8f) hv = hMin;
-						else if(a >= 1e8f) hv = hMax;
-						else if(b >= 1e8f) hv = hMin;
-						else hv = hMin + (hMax - hMin) * (a - 0.5f) / (a + b - 1.0f);
-						R[(size_t)c] = hv;
+						float sw = 0.0f, sh = 0.0f;
+						for(int li = 0; li < nLvl; li++) {
+							const float dd = dL[li][(size_t)c];
+							if(dd >= 1e8f) continue;
+							const float wgt = 1.0f / std::max(dd - 0.5f, 0.25f);
+							sw += wgt; sh += wgt * lvl[li];
+						}
+						R[(size_t)c] = sw > 0.0f ? sh / sw : hMin;
 					}
 					nComp++;
+				}
+			}
+			// murs plans : pour chaque segment vertical (colonne) et horizontal (ligne) de la bande, les deux pixels juste au-dela de ses bouts ;
+			// s'ils sont deux niveaux differents, la hauteur varie lineairement le long du segment (face plane, comme un mur dessine de face
+			// ou de cote). Chaque pixel prend le segment valide le plus court (l'epaisseur du mur, pas sa longueur) ; sans segment valide
+			// (escalier tournant, forme irreguliere), la hauteur du parcours en largeur ci-dessus est gardee
+			{
+				std::vector<float> axH(np, 0.0f);
+				std::vector<int> axLen(np, INT32_MAX); // longueur du segment retenu (x 10 ; diagonales x 14 : pas de racine de 2)
+				std::vector<uint8_t> axDir(np, 0);     // debugramp : 1 colonne, 2 ligne, 3 diagonale
+				// segments le long d'une direction (sx, sy) a partir d'un point de depart, jusqu'au bord de l'ecran
+				auto line = [&](int x, int y, int sx, int sy, int cost, uint8_t dirId) {
+					while(x >= 0 && y >= 0 && x < w && y < hgt) {
+						if(!in(x, y)) { x += sx; y += sy; continue; }
+						const int xs = x, ys = y;
+						int n = 0;
+						while(x >= 0 && y >= 0 && x < w && y < hgt && in(x, y)) { x += sx; y += sy; n++; }
+						float hA = 0.0f, hB = 0.0f;
+						const bool okA = levH(xs - sx, ys - sy, hA);
+						const bool okB = levH(x, y, hB); // premier pixel apres le segment
+						if(okA && okB && std::fabs(hA - hB) >= 0.5f) {
+							const int len = n * cost;
+							for(int k2 = 0; k2 < n; k2++) {
+								const size_t c = (size_t)(ys + k2 * sy) * w + (size_t)(xs + k2 * sx);
+								if(len >= axLen[c]) continue;
+								const float tt = ((float)k2 + 0.5f) / (float)n;
+								axH[c] = hA + (hB - hA) * tt; axLen[c] = len; axDir[c] = dirId;
+							}
+						}
+					}
+				};
+				for(int x = 0; x < w; x++) line(x, 0, 0, 1, 10, 1);                                  // colonnes
+				for(int y = 0; y < hgt; y++) line(0, y, 1, 0, 10, 2);                                // lignes
+				// diagonales : murs en biais (angles a 45 degres des donjons), la pente traverse le mur en diagonale
+				for(int x = 0; x < w; x++) line(x, 0, 1, 1, 14, 3);
+				for(int y = 1; y < hgt; y++) line(0, y, 1, 1, 14, 3);
+				for(int x = 0; x < w; x++) line(x, hgt - 1, 1, -1, 14, 3);
+				for(int y = 0; y < hgt - 1; y++) line(0, y, 1, -1, 14, 3);
+				for(size_t c = 0; c < np; c++) { if(axLen[c] != INT32_MAX && (rt.GrpSd[c] & bit)) R[c] = axH[c]; }
+				if(dio.DebugRamp && rt.G[g].size() == (size_t)W * H) {
+					// teinte des pixels du groupe : bleu = segment vertical, vert = segment horizontal, rouge = distances ; clair = haut
+					float hLoAll = 1e9f, hHiAll = -1e9f;
+					for(int k2 = 0; k2 < 4; k2++) { if(rt.HasLayerH) { hLoAll = std::min(hLoAll, rt.LayerH[k2]); hHiAll = std::max(hHiAll, rt.LayerH[k2]); } }
+					for(size_t c = 0; c < np; c++) { if(rt.GrpSd[c] & bit) { hLoAll = std::min(hLoAll, R[c]); hHiAll = std::max(hHiAll, R[c]); } }
+					const float span = std::max(1.0f, hHiAll - hLoAll);
+					for(int yy = 0; yy < hgt; yy++) for(int xx = 0; xx < w; xx++) {
+						const size_t c = (size_t)yy * w + xx;
+						if(!(rt.GrpSd[c] & bit)) continue;
+						const float tt = std::clamp((R[c] - hLoAll) / span, 0.0f, 1.0f);
+						const uint32_t lum = (uint32_t)(60.0f + 195.0f * tt);
+						const uint32_t col = axDir[c] == 1 ? (lum) : (axDir[c] == 2 ? (lum << 8) : (axDir[c] == 3 ? ((lum << 16) | (lum << 8)) : (lum << 16)));
+						for(uint32_t v = 0; v < S; v++) for(uint32_t u = 0; u < S; u++) {
+							uint32_t& px = rt.G[g][(size_t)(yy * S + v) * W + (size_t)xx * S + u];
+							if(px >> 24) px = 0xFF000000u | col;
+						}
+					}
+					if((rt.Calls % 120) == 1) MessageManager::Log("[HD-SNES-DIORAMA] debugramp : groupe " + std::to_string(g + 1) + ", hauteurs " + std::to_string((int)hLoAll) + " (sombre) a " + std::to_string((int)hHiAll) + " (clair) ; bleu = colonne, vert = ligne, jaune = diagonale, rouge = distances");
 				}
 			}
 			scene.ExtraRamp[g] = R.data();

@@ -1261,6 +1261,9 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 					} else if(lk.compare(0, 9, "rowcache=") == 0) {
 						const std::string v = lk.substr(9);
 						dio.RowCache = !(v == "off" || v == "0" || v == "false" || v == "no");
+					} else if(lk.compare(0, 10, "debugramp=") == 0) {
+						const std::string v = lk.substr(10);
+						dio.DebugRamp = (v == "on" || v == "1" || v == "true" || v == "yes");
 					} else if(lk.compare(0, 14, "debugmaterial=") == 0) {
 						const std::string v = lk.substr(14);
 						dio.DebugMaterial = (v == "on" || v == "1" || v == "true" || v == "yes");
