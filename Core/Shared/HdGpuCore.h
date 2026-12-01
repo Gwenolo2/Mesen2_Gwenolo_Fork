@@ -123,6 +123,19 @@ struct HdDioramaNormals
 	bool FlipY = false;
 };
 
+// Materiaux par pixel des couches (SNES <setTexture> : normale, occlusion, rugosite). Img[i] : i = 0..3 L0..L3, 4.. groupes ; meme taille
+// que les couches ; RGBA : R, G = normale x, y (128 = plat), B = occlusion (255 = aucune), A = brillance 1..255 (0 = pas de materiau).
+// Seules les lignes Y0[i] .. Y0[i] + Rows[i] - 1 sont envoyees (groupes : la bande du groupe). Eclaire par les lumieres de scene.
+struct HdDioramaMaterials
+{
+	bool Active = false;
+	const uint32_t* Img[4 + HdDioMaxGroups] = {};
+	uint32_t Y0[4 + HdDioMaxGroups] = {}, Rows[4 + HdDioMaxGroups] = {};
+	float Specular = 0.5f;
+	bool Debug = false;   // debugmaterial=on : la normale du materiau remplace la couleur (rouge = x, vert = y)
+	uint32_t Version = 0; // change quand les images ont change (sinon les textures du GPU sont reprises telles quelles)
+};
+
 // H1 : objets 3D de decor (doc 45). Position en pixels NES de la scene (comme les lumieres) ; Rot = rotation du modele (3 lignes).
 struct HdDioramaObject
 {
@@ -202,6 +215,7 @@ struct HdDioramaScene
 	HdDioramaLights Lights;               // G6a : lumieres de scene
 	HdDioramaShadow Shadow;               // G6c : ombres des sprites
 	HdDioramaNormals Normals;             // G6d : cartes de normales
+	HdDioramaMaterials Mats;              // SNES <setTexture> : materiaux par pixel (normale, occlusion, rugosite)
 	HdDioramaObjects Objects;             // H1 : objets 3D de decor
 	HdDioramaP3Batch P3[4]; int P3Count = 0; // <3DParticles> (diorama NES)
 	float P3Tint[3] = { 1.0f, 1.0f, 1.0f };   // <DayNight> : teinte des particules 3D non additives
@@ -248,6 +262,14 @@ struct HdDioramaScene
 	// du plan) est dessinee debout a ses pieds comme un sprite. La carte SpriteFoot doit contenir aussi les pieds de ces silhouettes.
 	// Le bit du groupe doit etre retire de FlatMask par l'appelant. ExtraStandN = 0 : groupe dessine normalement.
 	bool ExtraStand[HdDioMaxGroups] = {};
+	// topDown, niveaux (diorama SNES) : ExtraRamp[g] = hauteur absolue (pixels) de chaque pixel du plan (RampW x RampH, lignes de haut en bas) ;
+	// le groupe est dessine en grille dont les sommets suivent ces hauteurs (murs et escaliers qui relient deux niveaux). nullptr = plan plat.
+	const float* ExtraRamp[HdDioMaxGroups] = {};
+	uint32_t RampW = 0, RampH = 0;
+	float StandH[4] = { 0, 0, 0, 0 }; // topDown : hauteur du sol des silhouettes debout de L0..L3 (sprites d'un niveau sureleve)
+	float SpriteBlobXH[64] = {}; bool SpriteBlobXHOn = false; // niveaux : hauteur du sol sous chaque silhouette de SpriteBlobX (remplace StandH)
+	bool HComp = false;
+	bool LevelDepth = true;           // niveaux : sols et murs ecrivent leur profondeur (sprites caches derriere)               // topDown, niveaux : plans eleves ramenes a leur taille 2D (echelle (D - h) / D, vue de dessus identique au 2D)
 	float ExtraBlob[HdDioMaxGroups][64][4] = {};
 	int ExtraBlobN[HdDioMaxGroups] = {};
 	// G3h : envoi reduit. L0Uniform : L0 est une seule couleur (envoyee en 1 x 1). RowDirty[k] (k = 0..3, nullptr = image entiere) :
@@ -336,6 +358,8 @@ private:
 	unsigned int _progSky = 0;
 	unsigned int _shadowTex = 0;
 	unsigned int _nrmTex[2 + HdDioMaxGroups] = {};
+	unsigned int _mtTex[4 + HdDioMaxGroups] = {}; // materiaux par pixel (unite 13)
+	uint32_t _mtVer[4 + HdDioMaxGroups] = {}, _mtY0[4 + HdDioMaxGroups] = {}, _mtRows[4 + HdDioMaxGroups] = {}; // derniere version envoyee
 	bool _skyProgFailed = false;
 	bool BuildSkyProgram();
 	// H1 : objets 3D : programme de maillage, donnees des sommets en texture (3 texels par sommet), profondeur propre a la passe
@@ -353,6 +377,7 @@ private:
 	bool BuildResolveProgram();
 	unsigned int _extraTex[HdDioMaxGroups] = {}; // G3e : bandes des couches <DioramaDepth>
 	unsigned int _sprFootTex = 0; // topDown : pied des sprites (R8)
+	unsigned int _rampTex[HdDioMaxGroups] = {}; // topDown : hauteurs des groupes ramp=on (R32F)
 	unsigned int _extraMaskTex[HdDioMaxGroups] = {}; // masque de profondeur des groupes (topDown)
 	// G3b2 : textures de murs envoyees une fois (cle = adresse des pixels, taille et signature de quelques pixels)
 	struct WallTex { const uint32_t* Pix; uint32_t W, H, Sig; unsigned int Tex; };

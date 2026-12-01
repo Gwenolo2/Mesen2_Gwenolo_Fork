@@ -36,6 +36,8 @@ struct SnesHdDioFrame
 	int BgMode = 1;
 	bool Bg3Priority = false;
 	uint32_t FrameNumber = 0;
+	const struct SnesHdSetTextureInfo* const* SetTex = nullptr; // <setTexture> : regle active de chaque case (case - 1), nullptr = inactive
+	uint32_t SetTexN = 0;
 	const SnesHdScreenInfo* Screen = nullptr; // defilement par ligne (repere ref=bgN)
 	SnesHdThreadPool* Pool = nullptr;
 };

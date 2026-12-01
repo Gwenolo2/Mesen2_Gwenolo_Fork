@@ -68,6 +68,7 @@ struct TileData {
   // --- HD PACK ---
   SnesHdPackTileInfo *HdTile = nullptr;
   uint64_t HdHash = 0; // hash memoire de la tile (meme calcul que le Builder), meme sans <tile> dans le pack (diorama : Tile2Obj)
+  uint8_t TexSlot = 0; // <setTexture> : case de regles de texture de cette tile (hash + palette), 0 = aucune
 };
 
 struct LayerData {

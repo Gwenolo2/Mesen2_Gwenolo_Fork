@@ -518,6 +518,12 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 				bool has[128] = {}, hasB[128] = {};
 				for(const auto& spr : _framePack->ActiveSpritesQueues[hdReadIndex]) {
 					if(!spr.HdTile || spr.OamIndex >= 128) continue;
+					if(!m->SprPalettes.empty()) {
+						// palette de la <tile> HD reconnue (palette du pack ; une tile declaree avec * ne se distingue pas)
+						bool palOk = false;
+						for(uint32_t pl : m->SprPalettes) { if(spr.HdTile->PaletteHash == pl) { palOk = true; break; } }
+						if(!palOk) continue;
+					}
 					bool hit = false;
 					for(uint64_t h : m->SprHashes) { if(h == spr.HdTile->MemoryHash) { hit = true; break; } }
 					if(!hit && !m->SprImage.empty() && spr.HdTile->Bitmap) {
@@ -2467,6 +2473,32 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 	}
 
 	const auto tPrep1 = std::chrono::steady_clock::now();
+	// <setTexture> : regle active de chaque case (premiere regle vraie de la case, conditions evaluees une fois par image)
+	std::vector<const SnesHdSetTextureInfo*> setTexRule;
+	if(_framePack && !_framePack->SetTextureSlots.empty()) {
+		std::vector<int8_t> ruleOn(_framePack->SetTextures.size(), -1);
+		setTexRule.assign(_framePack->SetTextureSlots.size(), nullptr);
+		for(size_t si = 0; si < _framePack->SetTextureSlots.size(); si++) {
+			for(int ri : _framePack->SetTextureSlots[si]) {
+				if(ri < 0 || (size_t)ri >= ruleOn.size()) continue;
+				SnesHdSetTextureInfo& r = *_framePack->SetTextures[(size_t)ri];
+				if(ruleOn[(size_t)ri] < 0) {
+					bool on = r.Texture != nullptr;
+					if(on) { r.Texture->Init(); on = r.Texture->Width > 0 && r.Texture->Height >= (uint32_t)r.Frames && r.Texture->PixelData.size() >= (size_t)r.Texture->Width * r.Texture->Height; }
+					if(on) { // cartes du materiau : une carte vide (PNG illisible) est retiree
+						SnesHdPackBitmapInfo** maps[3] = { &r.NormalTex, &r.RoughTex, &r.AoTex };
+						for(SnesHdPackBitmapInfo** m : maps) { if(*m) { if((*m)->Width == 0 || (*m)->Height == 0 || (*m)->PixelData.size() < (size_t)(*m)->Width * (*m)->Height) *m = nullptr; } } // decodees au chargement
+					}
+					ruleOn[(size_t)ri] = (on && r.MatchesCondition()) ? 1 : 0;
+				}
+				if(ruleOn[(size_t)ri] == 1) { setTexRule[si] = &r; break; }
+			}
+		}
+	}
+	const uint32_t setTexFrame = _framePack ? _framePack->ScreenInfo.FrameNumber : 0u;
+	auto setTexColor = [&](const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sx, uint32_t sy) -> uint32_t {
+		return SnesHdSetTexSample(r, wx, wy, sx, sy, scale, setTexFrame);
+	};
 	for(uint32_t y = 0; y < cropHeight; y++) {
 		uint32_t snesY = y + srcY;
 		uint32_t outY = y + dstY;
@@ -2565,8 +2597,19 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 				continue;
 			}
 
+			// <setTexture> : tile de BG listee, regle vraie : la texture remplace son dessin (SD ou HD)
+			const SnesHdSetTextureInfo* setTex = (!hdData.IsSprite && hdData.TexSlot && hdData.TexSlot <= setTexRule.size()) ? setTexRule[hdData.TexSlot - 1] : nullptr;
+			uint16_t setTexWX = hdData.WorldX, setTexWY = hdData.WorldY;
+			// fond a l'ecran principal (aucune source dessinee : priorite 0) et BG liste sur l'ecran secondaire, montre par le color math
+			// (Zelda 3 : etage du bas des donjons, BG1 sur l'ecran secondaire seulement) : texture de ce BG
+			if(!setTex && !setTexRule.empty() && !hdDataMain.IsSprite && hdDataMain.Tile == nullptr && hdDataMain.SnesPriorityLevel == 0 && hdDataMain.TexSlot == 0 &&
+			   !hdDataSub.IsSprite && hdDataSub.TexSlot && hdDataSub.TexSlot <= setTexRule.size() && setTexRule[hdDataSub.TexSlot - 1]) {
+				setTex = setTexRule[hdDataSub.TexSlot - 1];
+				setTexWX = hdDataSub.WorldX; setTexWY = hdDataSub.WorldY;
+			}
+
 			// CAPTURE DES TUILES DE BASE (Sprites et Backgrounds)
-			if(hdData.Tile != nullptr && !hdData.Tile->HdTileData.empty()) {
+			if(!setTex && hdData.Tile != nullptr && !hdData.Tile->HdTileData.empty()) {
 				int visualX = hdData.IsSprite
 					? (hdData.HFlip ? (7 - hdData.TileX) : hdData.TileX)
 					: (hdData.HFlip ? hdData.TileX : (7 - hdData.TileX));
@@ -2624,9 +2667,34 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 				}
 			}
 
+			if(setTex) {
+				// texture : melangee a la couleur d'origine si elle est transparente ou alpha= < 1 ; couleurs du bloc calculees d'un coup
+				uint32_t texBlk[16 * 16];
+				const bool blkOk = scale <= 16;
+				if(blkOk) SnesHdSetTexBlock(*setTex, setTexWX, setTexWY, scale, setTexFrame, texBlk);
+				for(uint32_t sy2 = 0; sy2 < scale; sy2++) {
+					for(uint32_t sx2 = 0; sx2 < scale; sx2++) {
+						const uint32_t pi = (outY * scale + sy2) * outWidth + (outX * scale + sx2);
+						if(pixelZ < _zBuffer[pi]) continue;
+						uint32_t tc = blkOk ? texBlk[sy2 * scale + sx2] : setTexColor(*setTex, setTexWX, setTexWY, sx2, sy2);
+						uint32_t a = (uint32_t)((float)(tc >> 24) * setTex->Alpha + 0.5f);
+						const uint32_t base = sdColor | 0xFF000000u;
+						if(a < 255) {
+							const uint32_t ia = 255 - a;
+							const uint32_t rr = (((tc >> 16) & 0xFF) * a + ((base >> 16) & 0xFF) * ia) / 255;
+							const uint32_t gg = (((tc >> 8) & 0xFF) * a + ((base >> 8) & 0xFF) * ia) / 255;
+							const uint32_t bb = ((tc & 0xFF) * a + (base & 0xFF) * ia) / 255;
+							tc = (rr << 16) | (gg << 8) | bb;
+						}
+						out[pi] = tc | 0xFF000000u;
+						_zBuffer[pi] = pixelZ;
+					}
+				}
+			} else {
 			// Rendu standard du pixel : ApplyFilterSpritesStandard gère l'effacement du sprite natif
 			// et la restauration de UnderlyingColor (évite les empreintes noires sous les sprites HD).
 			ApplyFilterSpritesStandard(outX, outY, scale, outWidth, sdColor, hdData, pixelZ, out);
+			}
 		}
 	} 
 
@@ -6697,6 +6765,7 @@ if(video->IsPlaying && video->VideoPlayer != nullptr) {
 			for(uint32_t r = 0; r < 239 && df.BgMode != 7; r++) { if(hdBuffer[r * 256 + 128].IsMode7 || hdBuffer[r * 256 + 8].IsMode7) df.BgMode = 7; }
 		}
 		df.FrameNumber = _framePack->ScreenInfo.FrameNumber; df.Screen = &_framePack->ScreenInfo; df.Pool = &_pool;
+		df.SetTex = setTexRule.empty() ? nullptr : setTexRule.data(); df.SetTexN = (uint32_t)setTexRule.size(); // <setTexture> sous les sprites
 		const auto tDioRun = std::chrono::steady_clock::now();
 		const bool dioDrawn = SnesHdDioRun(*_dio, *_framePack, df);
 		SnesHdDioPost(*_dio, *_framePack, df, dioDrawn); // <DayNight> en 2D si la scene n'a pas ete dessinee

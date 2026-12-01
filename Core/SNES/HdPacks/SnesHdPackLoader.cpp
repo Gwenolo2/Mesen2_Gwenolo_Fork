@@ -412,6 +412,7 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 		return (l == "<noliquidreflect>" || l == "<noliquidrefelct>") ? 17 : 0;
 	};
 	std::vector<int> frontBlockId, frontBlockCount;                 // numero du bloc, tiles ajoutees
+	std::vector<int> setTexStack;                                     // <setTexture>{ ouvert : index de la regle (-1 = refusee)
 	std::vector<int> dioDepthStack, dioDepthCount;                  // diorama (doc 59) : groupe (1..8, 0 = refuse) de chaque bloc <DioramaDepth>{ ouvert, tiles du bloc
 	std::vector<int> dioShadowStack, dioShadowCount;                // diorama (doc 59) : regle (1..255, 0 = refusee) de chaque bloc <DioramaShadow>{ ouvert
 	std::vector<std::pair<int, std::vector<SnesHdPackCondition*>>> dioSprStack; // diorama (doc 59) : couche et conditions de chaque bloc <DioramaSprites>{ ouvert
@@ -778,6 +779,13 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 					if(dioShadowStack.back() > 0) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <DioramaShadow>{ } : " + std::to_string(dioShadowCount.back()) + " tile(s) avec la regle d'ombre " + std::to_string(dioShadowStack.back()));
 					dioShadowStack.pop_back(); dioShadowCount.pop_back();
 				}
+			} else if(!blockKinds.empty() && blockKinds.back() == 'T') {
+				blockKinds.pop_back();
+				if(!setTexStack.empty()) {
+					const int ri = setTexStack.back();
+					if(ri >= 0) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture>{ } : " + std::to_string(outData->SetTextures[(size_t)ri]->TileCount) + " tile(s) avec la texture " + outData->SetTextures[(size_t)ri]->Path);
+					setTexStack.pop_back();
+				}
 			} else if(!blockKinds.empty() && blockKinds.back() == 'D') {
 				blockKinds.pop_back();
 				if(!dioDepthStack.empty()) {
@@ -847,6 +855,102 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 			noReflBlockStack.push_back(blockConds);
 			noReflBlockCount.push_back(0);
 			blockKinds.push_back('N');
+			continue;
+		}
+
+		// DÉBUT DE BLOC [conditions]<setTexture>texture.png,scalex=100,scaley=100,...{ <tile>HASH,palette|* ... } : les tiles listees
+		// prennent la couleur de la texture, calee sur le monde du BG (continue, defile avec lui). Animation : speedx/speedy, frames/framedelay,
+		// wave/wavelen/wavespeed/wavey (eau, lave)
+		if(StringUtilities::ToLower(lineContent.substr(0, 12)) == "<settexture>") {
+			std::string params = StringUtilities::Trim(lineContent.substr(12));
+			if(params.empty() || params.back() != '{') {
+				MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : forme bloc attendue (texture.png,options{ puis <tile>HASH,palette puis }), ligne ignoree.");
+				continue;
+			}
+			params = StringUtilities::Trim(params.substr(0, params.size() - 1));
+			auto st = std::make_unique<SnesHdSetTextureInfo>();
+			st->Conditions = currentConditions;
+			bool ok = true;
+			std::string normalPath, roughPath, aoPath;
+			for(const std::string& raw : StringUtilities::Split(params, ',')) {
+				const std::string tk = StringUtilities::Trim(raw);
+				if(tk.empty()) continue;
+				const size_t eq = tk.find('=');
+				if(eq == std::string::npos) { if(st->Path.empty()) st->Path = NormalizePath(tk); continue; }
+				const std::string k = StringUtilities::ToLower(StringUtilities::Trim(tk.substr(0, eq))), v = StringUtilities::Trim(tk.substr(eq + 1));
+				// cartes du materiau (diorama) : chemins de PNG ; roughness= accepte aussi un nombre (rugosite uniforme 0..1)
+				if(k == "normal" || k == "normalmap") { normalPath = NormalizePath(v); continue; }
+				if(k == "ao" || k == "occlusion") { aoPath = NormalizePath(v); continue; }
+				if(k == "normaly") { const std::string lv = StringUtilities::ToLower(v); st->NormalFlipY = (lv == "dx" || lv == "directx" || lv == "down"); continue; }
+				if(k == "roughness" || k == "rough") {
+					try { size_t used = 0; const float rv = std::stof(v, &used); if(used == v.size()) { st->Roughness = std::clamp(rv, 0.0f, 1.0f); st->HasRoughValue = true; continue; } } catch(...) {}
+					roughPath = NormalizePath(v); continue;
+				}
+				float f = 0.0f;
+				try { f = std::stof(v); } catch(...) { if(k != "texture" && k != "path") { MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : valeur invalide : " + tk); continue; } }
+				if(k == "texture" || k == "path") st->Path = NormalizePath(v);
+				else if(k == "scale") { if(f > 0) st->TexelPerPxX = st->TexelPerPxY = 100.0f / f; }
+				else if(k == "scalex") { if(f > 0) st->TexelPerPxX = 100.0f / f; }
+				else if(k == "scaley") { if(f > 0) st->TexelPerPxY = 100.0f / f; }
+				else if(k == "offx" || k == "offsetx") st->OffX = f;
+				else if(k == "offy" || k == "offsety") st->OffY = f;
+				else if(k == "speedx") st->SpeedX = f;
+				else if(k == "speedy") st->SpeedY = f;
+				else if(k == "frames") st->Frames = std::max(1, (int)f);
+				else if(k == "framedelay" || k == "delay") st->FrameDelay = std::max(1, (int)f);
+				else if(k == "wave" || k == "wavex") st->WaveAmp = f;
+				else if(k == "wavey") st->WaveAmpY = f;
+				else if(k == "wavelen" || k == "wavelength") { if(f > 0) st->WaveLen = f; }
+				else if(k == "wavespeed") st->WaveSpeed = f;
+				else if(k == "alpha") st->Alpha = std::clamp(f, 0.0f, 1.0f);
+				else if(k == "nstrength" || k == "normalstrength") st->NStrength = std::max(0.0f, f);
+				else if(k == "aostrength") st->AoStrength = std::clamp(f, 0.0f, 1.0f);
+				else if(k == "specular" || k == "spec") st->Specular = std::max(0.0f, f);
+				else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : option inconnue : " + tk);
+			}
+			if(st->Path.empty()) { ok = false; MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : chemin de la texture manquant, bloc ignore."); }
+			if(ok) {
+				auto itBmp = loadedBitmaps.find(st->Path);
+				if(itBmp != loadedBitmaps.end()) st->Texture = itBmp->second;
+				else {
+					auto bitmap = std::make_unique<SnesHdPackBitmapInfo>();
+					bitmap->PngName = st->Path;
+					VirtualFile pngFile(FolderUtilities::CombinePath(rootFolder, st->Path));
+					if(pngFile.IsValid()) pngFile.ReadFile(bitmap->FileData);
+					else { ok = false; MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : texture introuvable : " + st->Path + ", bloc ignore."); }
+					if(ok) { st->Texture = bitmap.get(); loadedBitmaps[st->Path] = bitmap.get(); outData->ImageFileData.push_back(std::move(bitmap)); }
+				}
+			}
+			// cartes du materiau (facultatives : une carte introuvable est ignoree, la texture de couleur reste)
+			auto loadMap = [&](const std::string& path, const char* what) -> SnesHdPackBitmapInfo* {
+				if(path.empty()) return nullptr;
+				auto it = outData->SetTextureMapByPath.find(path);
+				if(it != outData->SetTextureMapByPath.end()) return it->second;
+				VirtualFile f(FolderUtilities::CombinePath(rootFolder, path));
+				if(!f.IsValid()) { MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : carte " + what + " introuvable : " + path + " (ignoree)"); return nullptr; }
+				auto bitmap = std::make_unique<SnesHdPackBitmapInfo>();
+				bitmap->PngName = path;
+				// decodee tout de suite (stb : PNG 8 ou 16 bits, JPG en niveaux de gris, cartes PBR du web), sans passer par Init()
+				std::vector<uint8_t> raw;
+				f.ReadFile(raw);
+				if(!SnesHdDecodeImageFallback(raw, bitmap->PixelData, bitmap->Width, bitmap->Height) || bitmap->Width == 0 || bitmap->Height == 0) {
+					MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : carte " + what + " illisible : " + path + " (ignoree)");
+					return nullptr;
+				}
+				MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : carte " + what + " " + std::to_string(bitmap->Width) + "x" + std::to_string(bitmap->Height) + " : " + path);
+				SnesHdPackBitmapInfo* bp = bitmap.get();
+				outData->SetTextureMapByPath[path] = bp;
+				outData->SetTextureMaps.push_back(std::move(bitmap));
+				return bp;
+			};
+			if(ok) {
+				st->NormalTex = loadMap(normalPath, "normal=");
+				st->RoughTex = loadMap(roughPath, "roughness=");
+				st->AoTex = loadMap(aoPath, "ao=");
+			}
+			if(ok) { setTexStack.push_back((int)outData->SetTextures.size()); outData->SetTextures.push_back(std::move(st)); }
+			else setTexStack.push_back(-1);
+			blockKinds.push_back('T');
 			continue;
 		}
 
@@ -1034,18 +1138,20 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 				opts = StringUtilities::Trim(opts.substr(0, opts.size() - 1));
 				if(!currentConditions.empty()) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <DioramaDepth>{ : les conditions [ ] ne sont pas prises en charge sur un groupe, ignorees.");
 				// stand=on|off (propre au SNES pour l'instant) : retire avant le chargeur NES
-				bool standOn = false;
+				bool standOn = false, rampOn = false;
 				{
 					std::string rest;
 					for(const std::string& raw : StringUtilities::Split(opts, ',')) {
 						const std::string tk = StringUtilities::Trim(raw), lk = StringUtilities::ToLower(tk);
 						if(lk.compare(0, 6, "stand=") == 0) { const std::string sv = lk.substr(6); standOn = (sv == "on" || sv == "1" || sv == "true" || sv == "yes"); }
+						else if(lk.compare(0, 5, "ramp=") == 0) { const std::string sv = lk.substr(5); rampOn = (sv == "on" || sv == "1" || sv == "true" || sv == "yes"); }
 						else if(!tk.empty()) rest += (rest.empty() ? "" : ",") + tk;
 					}
 					opts = rest;
 				}
 				const int gid = HdPackLoader::ParseForeignDepthBlock(rootFolder, opts, dio.Data);
 				if(gid >= 1 && gid <= 8 && standOn) dio.GroupStand[gid - 1] = true;
+				if(gid >= 1 && gid <= 8 && rampOn && !standOn) dio.GroupRamp[gid - 1] = true;
 				if(gid <= 0 || gid > 8) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <DioramaDepth>{ refuse (options invalides ou plus de 8 groupes), les tiles du bloc restent dans leur couche : " + lineContent);
 				dioDepthStack.push_back(gid > 0 && gid <= 8 ? gid : 0); dioDepthCount.push_back(0);
 				blockKinds.push_back('D');
@@ -1143,6 +1249,21 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 						const std::string v = lk.substr(4);
 						if(v.size() == 3 && v[0] == 'b' && v[1] == 'g' && v[2] >= '1' && v[2] <= '4') dio.RefBg = v[2] - '1';
 						else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <Diorama> : ref=bg1..bg4 attendu, ignore : " + tk);
+					} else if(lk.compare(0, 11, "debugpixel=") == 0) {
+						for(const std::string& pt : StringUtilities::Split(lk.substr(11), '|')) {
+							if(pt == "sprite" || pt == "link") { dio.DebugSprite = true; continue; }
+							size_t c = pt.find(':');
+							if(c == std::string::npos) c = pt.find(';'); // 112;88 accepte aussi
+							if(c == std::string::npos) continue;
+							try { dio.DebugPx.push_back({ std::stoi(pt.substr(0, c)), std::stoi(pt.substr(c + 1)) }); } catch(...) {}
+						}
+						dio.DebugLayers = true;
+					} else if(lk.compare(0, 14, "debugmaterial=") == 0) {
+						const std::string v = lk.substr(14);
+						dio.DebugMaterial = (v == "on" || v == "1" || v == "true" || v == "yes");
+					} else if(lk.compare(0, 12, "debuglayers=") == 0) {
+						const std::string v = lk.substr(12);
+						dio.DebugLayers = (v == "on" || v == "1" || v == "true" || v == "yes");
 					} else if(lk.compare(0, 6, "async=") == 0) {
 						const std::string v = lk.substr(6);
 						dio.Async = (v == "on" || v == "1" || v == "true" || v == "yes");
@@ -1218,6 +1339,34 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 
 			while(std::getline(ss, item, ',')) {
 				tokens.push_back(StringUtilities::Trim(item));
+			}
+
+			// <setTexture>{ ... } : la tile (hash, palette ou *) prend la texture du bloc
+			if(!setTexStack.empty() && !tokens.empty()) {
+				const int ri = setTexStack.back();
+				uint64_t th = 0; bool okH = true;
+				try { th = std::stoull(tokens[0], nullptr, 16); } catch(...) { okH = false; }
+				uint8_t tp = 255;
+				const std::string p = tokens.size() >= 2 ? StringUtilities::ToLower(StringUtilities::Trim(tokens[1])) : std::string("*");
+				if(!(p.empty() || p == "*" || p == "all" || p == "any")) { try { tp = (uint8_t)(std::stoul(p) & 7); } catch(...) { okH = false; } }
+				if(okH && ri >= 0) {
+					auto& lst = outData->SetTextureByHash[th];
+					uint8_t slot = 0;
+					for(const auto& e : lst) { if(e.first == tp) { slot = e.second; break; } }
+					if(!slot && outData->SetTextureSlots.size() < 255) {
+						outData->SetTextureSlots.emplace_back();
+						slot = (uint8_t)outData->SetTextureSlots.size();
+						lst.push_back({ tp, slot });
+					}
+					if(slot) {
+						auto& rl = outData->SetTextureSlots[(size_t)slot - 1];
+						if(std::find(rl.begin(), rl.end(), ri) == rl.end()) rl.push_back(ri);
+						outData->SetTextures[(size_t)ri]->TileCount++;
+					} else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : plus de 255 couples hash / palette, tile ignoree.");
+				} else if(!okH) MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <setTexture> : <tile>HASH,palette|* attendu : " + lineContent);
+				// simple reference (hash, palette[, autre champ]) : pas une <tile> complete (hash, palette, image, x, y)
+				if(tokens.size() < 5 && dioDepthStack.empty() && dioShadowStack.empty() && dioSprStack.empty() && frontBlockStack.empty() &&
+				   noReflBlockStack.empty() && spriteLightBlockStack.empty() && ign2dBlockStack.empty()) continue;
 			}
 
 			// Diorama (doc 59) : <DioramaDepth>{ ... } : la tile (hash, palette) va dans le groupe de profondeur du bloc ;
@@ -2668,6 +2817,9 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 						else if(k == "sprite") {
 							md->OnSprite = true;
 							for(std::string& h : StringUtilities::Split(v, '|')) { h = StringUtilities::Trim(h); if(!h.empty()) md->SprHashes.push_back(std::stoull(h, nullptr, 16)); }
+						}
+						else if(k == "spritepalette" || k == "palette") {
+							for(std::string& h : StringUtilities::Split(v, '|')) { h = StringUtilities::Trim(h); if(!h.empty()) md->SprPalettes.push_back((uint32_t)std::stoul(h)); }
 						}
 						else if(k == "spriteimage") {
 							md->OnSprite = true;
@@ -4283,7 +4435,7 @@ else if(StringUtilities::ToLower(lineContent.substr(0, 11)) == "<2dtexture>") {
 				tl->DioGroup = (uint8_t)dt.Group; marked++;
 			}
 		}
-		MessageManager::Log("[HD-SNES-DIORAMA] <DioramaDepth> : " + std::to_string(outData->Dio->Data.DioramaDepthGroups.size()) + " groupe(s), " + std::to_string(marked) + " tile(s) HD rattachee(s)" + (marked == 0 ? " (aucune : verifier les hash / palettes, ou les tiles doivent avoir une <tile> HD)" : ""));
+		MessageManager::Log("[HD-SNES-DIORAMA] <DioramaDepth> : " + std::to_string(outData->Dio->Data.DioramaDepthGroups.size()) + " groupe(s), " + std::to_string(marked) + " tile(s) HD rattachee(s) ; " + std::to_string(outData->Dio->DepthTiles.size()) + " hash liste(s) (une tile sans <tile> HD est reconnue par son hash a l'affichage)");
 	}
 	if(outData->Dio && (outData->DioRecord || outData->Dio->M7Sky.DioramaSkyboxRules.empty())) { // <m7skybox> seul : pas de diorama
 		MessageManager::Log(std::string("[HD-SNES-DIORAMA] chargement : <Diorama> ") + (outData->DioRecord ? "present" : "ABSENT (les autres balises diorama sont ignorees)") +

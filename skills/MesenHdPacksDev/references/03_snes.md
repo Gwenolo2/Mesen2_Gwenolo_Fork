@@ -30,7 +30,7 @@ Référence complète : doc projet **20** (balises SNES), **29** (`29_schema_bal
 | `<frontof3d>{ }` | éléments 2D devant la 3D (HUD) | 12 |
 
 ## Diorama HD-2D (doc 59, étape 1 : side, compile non testé)
-- Mêmes balises que le diorama NES (fiche 06) ; propres au SNES : `<DioramaLayer>bgN,layer=0..3|fixed|off[,prio=0|1]`, `<DioramaSprites>layer=…[,prio=0..3 | tile=HASH[,palette=N]]` (ou bloc `{ <tile>HASH }`), `<Diorama>…,ref=bgN` (repère du monde) ou `refx=$expr,refy=$expr`. `<background>…,wide=N,tall=N` : fond de L0 prolongé depuis son PNG au-delà de l'écran (pixels SNES ; sol de Zelda 3 : `<DioramaLayer>bg2,layer=0`).
+- Mêmes balises que le diorama NES (fiche 06) ; propres au SNES : `<DioramaLayer>bgN,layer=0..3|fixed|off[,prio=0|1]`, `<DioramaSprites>layer=…[,prio=0..3 | tile=HASH[,palette=N]]` (ou bloc `{ <tile>HASH }`), `<Diorama>…,ref=bgN` (repère du monde) ou `refx=$expr,refy=$expr`. Diagnostic : `<Diorama>…,debuglayers=on`, `debugpixel=X:Y|…`. Niveaux topDown : `<DioramaView>topDown,h0=..h3=[,levelocclusion=off]`, `<DioramaDepth>…,ramp=on` (fiche 06). `<background>…,wide=N,tall=N` : fond de L0 prolongé depuis son PNG au-delà de l'écran (pixels SNES ; sol de Zelda 3 : `<DioramaLayer>bg2,layer=0`).
 - Vue neutre (`yaw=0,pitch=0`) = image 2D. Coupé en Mode 7, modes 5/6 (512 px) et widescreen. Journal `[HD-SNES-DIORAMA]`.
 
 ## RAM
@@ -41,4 +41,4 @@ Référence complète : doc projet **20** (balises SNES), **29** (`29_schema_bal
 
 - `[cond]<setVariable>nom,chemin.png` puis `[cond]<background>$nom,…` : le PNG du fond suit la valeur courante de `$nom` (règle vraie la plus basse gagne, voir 01_principes).
 - Journal : `[HD-VAR] $nom = chemin` à chaque changement.
-
+- `[cond]<setTexture>texture.png,scalex=100,scaley=100[,speedx=,speedy=,frames=,framedelay=,wave=,wavey=,wavelen=,wavespeed=,alpha=]{ <tile>HASH,palette|* … }` (30/11, non compilé) : les tiles de BG listées (avec ou sans `<tile>` HD) prennent une texture **calée sur le monde** (continue, défile avec le BG ; scalex=100 = 1 texel par pixel HD), animée (défilement, images empilées, ondulation : eau, lave). Matériau dans le diorama (01/12) : `normal=`, `roughness=` (PNG ou nombre), `ao=`, `nstrength=`, `aostrength=`, `specular=`, `normaly=dx` ; éclairé par les `<DioramaLight>`. Détail dans `docs/claude/03_Format_HdPack.md`.

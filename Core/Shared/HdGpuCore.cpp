@@ -433,15 +433,27 @@ uniform vec4 uR;        // G3c : partie du plan couverte (origine xy, taille zw,
 uniform int uZb;        // occlude=on : ecrit la profondeur (meme formule que les objets 3D) pour le test contre eux
 uniform int uFlat;     // doc 53 (topDown) : 1 = couche posee a plat (sol) : uZ = hauteur, l'axe vertical de l'image devient la profondeur
 uniform float uIncC, uIncS; // doc 53 : cos et sin de l'inclinaison du plan a plat (0 = parallele au sol, 90 = parallele a l'ecran)
+uniform int uRamp;          // topDown, niveaux : 1 = grille dont chaque sommet prend la hauteur de uRampTex (murs / escaliers entre deux niveaux)
+uniform sampler2D uRampTex; // hauteurs absolues (pixels) sur tout le plan
+uniform vec2 uRampGrid;     // cellules de la grille (colonnes, lignes) sur la partie uR du plan
+uniform float uStandH;      // topDown : hauteur du sol des silhouettes debout de cette couche
+uniform int uHComp;         // topDown, niveaux : un plan a la hauteur h est ramene a sa taille 2D (echelle (D - h) / D)
 out vec2 vUV;
 void main()
 {
 	vec2 q[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
-	vec2 uv = q[gl_VertexID];
+	vec2 uv = q[gl_VertexID % 6];
+	if(uRamp != 0) { int cell = gl_VertexID / 6; int gw = int(uRampGrid.x + 0.5); uv = (vec2(float(cell % gw), float(cell / gw)) + uv) / uRampGrid; }
 	float k = uFlat != 0 ? 1.0 : (uKFix > 0.0 ? uKFix : (uD + uZ) / uD);
 	vec2 pv = uR.xy + uv * uR.zw;
-	vec3 P = uFlat != 0 ? vec3((pv.x - 0.5) * uSize.x, -uZ * uIncC + (pv.y - 0.5) * uSize.y * uIncS, uZ * uIncS - (pv.y - 0.5) * uSize.y * uIncC) : vec3((pv.x - 0.5) * uSize.x * k, (pv.y - 0.5) * uSize.y * k, uZ);
-	if(uStand != 0) P = vec3((pv.x - 0.5) * uSize.x, pv.y * uSize.y - uStandFoot, 0.5 * uSize.y - uStandFoot);   // debout sur le sol, pieds a uStandFoot
+	float zz = uZ;
+	if(uRamp != 0) zz += textureLod(uRampTex, pv, 0.0).r;
+	float kh = (uHComp != 0 && uFlat != 0) ? max(uD - zz, 1.0) / uD : 1.0;
+	vec3 P = uFlat != 0 ? vec3((pv.x - 0.5) * uSize.x * kh, -zz * uIncC + (pv.y - 0.5) * uSize.y * uIncS * kh, zz * uIncS - (pv.y - 0.5) * uSize.y * uIncC * kh) : vec3((pv.x - 0.5) * uSize.x * k, (pv.y - 0.5) * uSize.y * k, uZ);
+	if(uStand != 0) {   // debout sur le sol, pieds a uStandFoot ; niveau sureleve : pose a uStandH (meme echelle que son sol)
+		float ks = uHComp != 0 ? max(uD - uStandH, 1.0) / uD : 1.0;
+		P = vec3((pv.x - 0.5) * uSize.x * ks, (pv.y * uSize.y - uStandFoot) * ks - uStandH, (0.5 * uSize.y - uStandFoot) * ks);
+	}
 	vec3 c = vec3(dot(uRt0, P), dot(uRt1, P), dot(uRt2, P)) + vec3(0.0, 0.0, uD);
 	// projection homogene (comme les objets 3D) : un plan qui passe derriere la camera (sol topDown etendu) est decoupe par OpenGL
 	// au lieu d'avoir ses sommets ramenes a c.z = 1 (interpolation faussee). Identique a l'ancienne formule quand c.z >= 1.
@@ -496,6 +508,11 @@ uniform float uKFix;    // G6a : echelle imposee (meme variable que dans le somm
 uniform float uD;       // G6a : focale (meme variable que dans le sommet)
 uniform int uLightOn;   // G6a : 1 = lumieres de scene actives
 uniform int uNrmOn;     // G6d : 1 = la couche a une carte de normales
+uniform int uMtOn;          // materiaux par pixel (SNES <setTexture>) : 1 = la couche en a
+uniform sampler2D uMtTex;   // unite 13 : R, G normale, B occlusion, A brillance (0 = aucun)
+uniform vec2 uMtBand;       // bande de lignes (debut, hauteur, fractions de l'image)
+uniform float uMtSpec;      // force du reflet
+uniform int uMtDebug;       // 1 = affiche le materiau (normale x, y en rouge / vert, brillance en bleu) au lieu de la couleur
 uniform sampler2D uNrmTex;  // G6d : carte de normales (unite 4)
 uniform vec2 uNrmBand;      // G6d : bande de lignes de la carte (debut, hauteur, fractions de l'image)
 uniform vec2 uNrmP;         // G6d : x force du relief, y 1 = vert vers le bas
@@ -513,6 +530,9 @@ uniform vec4 uLC0, uLC1, uLC2, uLC3, uLC4, uLC5, uLC6, uLC7;  // rgb = couleur x
 uniform float uShade;   // G3c3 : facteur de couleur de la tranche (1 = inchange)
 uniform float uInvN;    // G3b1 : 1 / nombre de tranches de la couche (1 = feuille)
 uniform int uSprDepth;  // topDown : 1 = tranche de sprites : profondeur du pixel debout sur le sol, a ses pieds (uFoot)
+uniform float uStandH;  // niveaux : hauteur du sol de la silhouette (meme variable que dans le sommet)
+uniform int uHComp;     // niveaux : echelle (D - h) / D (meme variable que dans le sommet)
+uniform int uLvlDepth;  // niveaux : plan a plat qui ecrit sa profondeur (les sprites caches par un mur le sont vraiment)
 uniform sampler2D uFoot; // topDown : pied des sprites (unite 7), valeur = ligne du plan + 1 (0 = pas de sprite)
 uniform vec3 uRt2;      // 3e ligne de la rotation (meme variable que dans le sommet)
 uniform int uMaskPass;  // topDown : 1 = passe de profondeur du masque des groupes (pixels hors tile ignores)
@@ -710,6 +730,7 @@ R"(void main()
 	}
 	// topDown : passe de masque (profondeur seule) : seuls les pixels de tile du groupe ecrivent la profondeur
 	if(uStand != 0 && t.a < 0.004) discard;   // sprite debout : les pixels vides n'ecrivent pas la profondeur
+	if(uLvlDepth != 0 && t.a < 0.004) discard; // niveaux : les trous d'un etage n'ecrivent pas la profondeur
 	if(uMaskPass != 0 && (hole || t.a < 0.5)) discard;
 	// G3b2 : tranches arriere. Un pixel du bord de la forme (a moins d'un pixel NES d'un vide) prend le motif du mur : dessus ou
 	// dessous = motif du dessus, ancre au monde (xN + defilement) ; flancs = motif des flancs. Le reste garde l'image d'origine.
@@ -789,6 +810,27 @@ R"(	// G6a : lumieres de scene. Position monde du pixel : plan a l'echelle k de 
 				float gl = 1.0 - m.a;
 				mSpec = mp.w * gl * gl;
 				mShin = mix(4.0, 96.0, gl * gl);
+			}
+		}
+		// materiau par pixel (SNES <setTexture>) : normale dans le repere du plan, occlusion, reflet selon la brillance
+		if(uMtOn != 0) {
+			float vbm = (uv0.y - uMtBand.x) / max(uMtBand.y, 0.0001);
+			if(uv0.x >= 0.0 && uv0.x <= 1.0 && vbm >= 0.0 && vbm <= 1.0) {
+				vec4 mt = textureLod(uMtTex, vec2(uv0.x, vbm), 0.0);
+				if(mt.a > 0.002) {
+					vec2 nxy = mt.rg * 2.0 - 1.0;
+					if(dot(nxy, nxy) > 1.0) nxy = normalize(nxy);
+					vec3 nt = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));
+					vec3 Tb = vec3(1.0, 0.0, 0.0);
+					vec3 Bb = uFlat != 0 ? vec3(0.0, -uIncS, uIncC) : vec3(0.0, -1.0, 0.0);   // haut de l'image
+					vec3 Nb = uFlat != 0 ? vec3(0.0, -uIncC, -uIncS) : vec3(0.0, 0.0, -1.0);
+					N = normalize(nt.x * Tb + nt.y * Bb + nt.z * Nb);
+					mAo = mt.b;
+					float glm = clamp((mt.a * 255.0 - 1.0) / 254.0, 0.0, 1.0);
+					mSpec = uMtSpec * glm * glm;
+					mShin = mix(4.0, 96.0, glm * glm);
+					if(uMtDebug != 0) { t.rgb = vec3(mt.r, mt.g, glm) * t.a; mAo = 1.0; mSpec = 0.0; N = vec3(0.0, -1.0, 0.0); }
+				}
 			}
 		}
 		vec3 lit = uLAmb + LightOne(uLP0, uLC0, P, N) + LightOne(uLP1, uLC1, P, N) + LightOne(uLP2, uLC2, P, N) + LightOne(uLP3, uLC3, P, N)
@@ -896,7 +938,8 @@ R"(	// G6a : lumieres de scene. Position monde du pixel : plan a l'echelle k de 
 			float foot = texelFetch(uFoot, fi, 0).r * 255.0;
 			if(foot > 0.5) {
 				foot -= 1.0;
-				vec3 Pw = vec3(px - 0.5 * uSize.x, py - (foot + 1.0), 0.5 * uSize.y - (foot + 1.0));
+				float ks = uHComp != 0 ? max(uD - uStandH, 1.0) / uD : 1.0;
+				vec3 Pw = vec3((px - 0.5 * uSize.x) * ks, (py - (foot + 1.0)) * ks - uStandH, (0.5 * uSize.y - (foot + 1.0)) * ks);
 				float cz = max(dot(uRt2, Pw) + uD, 1.0);
 				float nz = (16384.0 + 1.0) / (16384.0 - 1.0) - 2.0 * 16384.0 / (16384.0 - 1.0) / cz;
 				fd = clamp(nz * 0.5 + 0.5, 0.0, 1.0);
@@ -1557,6 +1600,21 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 		G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		G.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)sc.ExtraRows[g], 0, GL_BGRA, GL_UNSIGNED_BYTE, sc.ExtraImg[g] + (size_t)sc.ExtraY0[g] * w);
 	}
+	// topDown, niveaux : hauteurs des groupes ramp=on (R32F, plan entier, filtrage lineaire : sommets entre deux pixels)
+	bool hasRamp[HdDioMaxGroups] = {};
+	for(int g = 0; g < HdDioMaxGroups; g++) {
+		hasRamp[g] = hasExtra[g] && sc.ExtraRamp[g] && sc.RampW > 0 && sc.RampH > 0;
+		if(!hasRamp[g]) continue;
+		if(!_rampTex[g]) {
+			G.GenTextures(1, &_rampTex[g]);
+			G.BindTexture(GL_TEXTURE_2D, _rampTex[g]);
+			G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		}
+		G.BindTexture(GL_TEXTURE_2D, _rampTex[g]);
+		G.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		G.TexImage2D(GL_TEXTURE_2D, 0, 0x822E /* GL_R32F */, (GLsizei)sc.RampW, (GLsizei)sc.RampH, 0, 0x1903 /* GL_RED */, GL_FLOAT, sc.ExtraRamp[g]);
+	}
 	// topDown : pied des sprites (une ligne d'octets par ligne du plan)
 	if(sc.SpriteFoot && sc.SpriteFootH > 0) {
 		if(!_sprFootTex) {
@@ -1705,6 +1763,41 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 		G.Uniform1i(U("uNrmTex"), 4);
 		G.Uniform2f(U("uNrmP"), sc.Normals.Strength, sc.Normals.FlipY ? 1.0f : 0.0f);
 	}
+	// materiaux par pixel (SNES <setTexture>, unite 13) : une texture par couche, filtre au plus proche
+	const GLint locMtOn = U("uMtOn");
+	bool mtOk[4 + HdDioMaxGroups] = {};
+	float mtBand[4 + HdDioMaxGroups][2] = {};
+	G.Uniform1i(locMtOn, 0);
+	if(sc.Mats.Active && sc.Lights.Active) {
+		for(int i = 0; i < 4 + HdDioMaxGroups; i++) {
+			if(!sc.Mats.Img[i]) continue;
+			uint32_t y0 = sc.Mats.Y0[i], rows = sc.Mats.Rows[i];
+			float b0 = (float)y0 / (float)h, b1 = (float)rows / (float)h;
+			if(i >= 4) { // groupe : la bande du groupe, comme sa texture de couleurs
+				if(!hasExtra[i - 4]) continue;
+				y0 = sc.ExtraY0[i - 4]; rows = sc.ExtraRows[i - 4];
+				b0 = 0.0f; b1 = 1.0f;
+			}
+			if(rows == 0 || y0 + rows > h) continue;
+			if(!_mtTex[i]) {
+				G.GenTextures(1, &_mtTex[i]);
+				G.BindTexture(GL_TEXTURE_2D, _mtTex[i]);
+				G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			}
+			if(sc.Mats.Version == 0 || _mtVer[i] != sc.Mats.Version || _mtY0[i] != y0 || _mtRows[i] != rows) { // envoi seulement si l'image a change
+				G.ActiveTexture(GL_TEXTURE0 + 13);
+				G.BindTexture(GL_TEXTURE_2D, _mtTex[i]);
+				G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				G.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)rows, 0, GL_BGRA, GL_UNSIGNED_BYTE, sc.Mats.Img[i] + (size_t)y0 * w);
+				G.ActiveTexture(GL_TEXTURE0);
+				_mtVer[i] = sc.Mats.Version; _mtY0[i] = y0; _mtRows[i] = rows;
+			}
+			mtOk[i] = true; mtBand[i][0] = b0; mtBand[i][1] = b1;
+		}
+		G.Uniform1i(U("uMtTex"), 13);
+		G.Uniform1f(U("uMtSpec"), sc.Mats.Specular);
+		G.Uniform1i(U("uMtDebug"), sc.Mats.Debug ? 1 : 0);
+	}
 	// G6c : ombres des sprites : masque des silhouettes (unite 3) et lumiere qui projette
 	const GLint locShOn = U("uShOn");
 	bool shadowOn = false;
@@ -1758,6 +1851,9 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 	G.Uniform1i(U("uTopTex"), 1);
 	G.Uniform1i(U("uSideTex"), 2);
 	G.Uniform1i(U("uFoot"), 7);
+	G.Uniform1i(U("uRampTex"), 5); G.Uniform1i(U("uRamp"), 0); G.Uniform1f(U("uStandH"), 0.0f);
+	G.Uniform1i(U("uHComp"), sc.HComp ? 1 : 0);
+	G.Uniform1i(U("uLvlDepth"), 0);
 	G.Uniform1i(U("uCt0"), 8); G.Uniform1i(U("uCt1"), 9); G.Uniform1i(U("uCt2"), 10); G.Uniform1i(U("uCt3"), 11);
 	G.Uniform1i(U("uCtM0"), 12); G.Uniform1i(U("uCtM1"), 13); G.Uniform1i(U("uCtM2"), 14); G.Uniform1i(U("uCtM3"), 15);
 	G.Uniform1i(U("uCtN"), 0);
@@ -2109,6 +2205,17 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 				} else {
 					G.Uniform1i(locNrmOn, 0);
 				}
+				// materiaux par pixel : couches L0..L3 -> 0..3, groupes -> 4..
+				const int mi = (lay >= 0 && lay < 4 + HdDioMaxGroups) ? lay : -1;
+				if(mi >= 0 && mtOk[mi]) {
+					G.Uniform1i(locMtOn, 1);
+					G.Uniform2f(U("uMtBand"), mtBand[mi][0], mtBand[mi][1]);
+					G.ActiveTexture(GL_TEXTURE0 + 13);
+					G.BindTexture(GL_TEXTURE_2D, _mtTex[mi]);
+					G.ActiveTexture(GL_TEXTURE0);
+				} else {
+					G.Uniform1i(locMtOn, 0);
+				}
 			}
 			G.ActiveTexture(GL_TEXTURE0 + 1); G.BindTexture(GL_TEXTURE_2D, wallTop[lay]);
 			G.ActiveTexture(GL_TEXTURE0 + 2); G.BindTexture(GL_TEXTURE_2D, wallSide[lay]);
@@ -2163,6 +2270,10 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 		G.Uniform1f(locDepth, s.Depth);
 		G.Uniform1f(locZ, s.Z);
 		if(occlOn) { G.Enable(GL_DEPTH_TEST); G.DepthFunc(GL_LEQUAL); G.DepthMask(GL_FALSE); }
+		// niveaux (topDown, h0..h3) : les plans a plat (sols, murs en pente) ecrivent leur profondeur ; les sprites debout dessines ensuite
+		// sont testes contre elle (un sprite derriere un mur ou sous le bord de l'etage du haut est cache)
+		const bool lvlDepth = sc.HComp && sc.LevelDepth && objDepthOn && !occlOn && flatSlice(s) && s.Layer >= 0 && s.Layer < 4 + HdDioMaxGroups;
+		if(lvlDepth) { G.Enable(GL_DEPTH_TEST); G.DepthFunc(GL_LEQUAL); G.DepthMask(GL_TRUE); G.Uniform1i(locZb, 1); G.Uniform1i(U("uLvlDepth"), 1); }
 		// topDown : un groupe a plat (montagne) ecrit sa profondeur, mais seulement sur ses tiles (masque), sans couleur ; les objets sont testes contre elle
 		const bool t2oWrite = objDepthOn && !occlOn && sc.FlatMask != 0 && s.Layer >= 4 && s.Layer < 12 && flatSlice(s) && sc.ExtraMask[s.Layer - 4] && _extraMaskTex[s.Layer - 4];
 		// topDown : sprites (L1, L3) testes contre la profondeur des montagnes et des objets, sans l'ecrire
@@ -2186,11 +2297,22 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 				const float* b = grpStand ? sc.ExtraBlob[sg][bi] : (sprX ? sc.SpriteBlobX[bi] : sc.SpriteBlob[bi]);
 				G.Uniform4f(locR, b[0] / sc.W, b[2] / sc.H, (b[1] - b[0]) / sc.W, (b[3] - b[2]) / sc.H);
 				G.Uniform1f(locStandFoot, b[3]);
+				G.Uniform1f(U("uStandH"), (!grpStand && s.Layer >= 0 && s.Layer < 4) ? ((sprX && sc.SpriteBlobXHOn) ? sc.SpriteBlobXH[bi] : sc.StandH[s.Layer]) : 0.0f);
 				G.DrawArrays(GL_TRIANGLES, 0, 6);
 			}
 			G.Uniform1i(locStand, 0);
+			G.Uniform1f(U("uStandH"), 0.0f);
 			G.Uniform2f(locStandBand, 0.0f, 1.0f);
 			G.Uniform4f(locR, 0.0f, 0.0f, 1.0f, 1.0f);
+		} else if(sg >= 0 && hasRamp[sg] && flatSlice(s) && !sc.Ext[s.Layer].Active) {
+			// topDown, niveaux : groupe ramp=on dessine en grille (une cellule par pixel SNES de sa bande), sommets a la hauteur de la carte
+			const float by0 = (float)sc.ExtraY0[sg] / (float)h, bh = (float)sc.ExtraRows[sg] / (float)h;
+			const int gw = (int)sc.W, gh = (std::max)(1, (int)std::ceil(bh * sc.H));
+			G.ActiveTexture(GL_TEXTURE0 + 5); G.BindTexture(GL_TEXTURE_2D, _rampTex[sg]); G.ActiveTexture(GL_TEXTURE0);
+			G.Uniform1i(U("uRamp"), 1); G.Uniform2f(U("uRampGrid"), (float)gw, (float)gh);
+			G.Uniform4f(locR, 0.0f, by0, 1.0f, bh);
+			G.DrawArrays(GL_TRIANGLES, 0, gw * gh * 6);
+			G.Uniform1i(U("uRamp"), 0);
 		} else {
 			G.DrawArrays(GL_TRIANGLES, 0, 6);
 		}
@@ -2208,6 +2330,7 @@ bool HdGpuCore::SubmitScene(const uint32_t* l0, const uint32_t* l1, const uint32
 			G.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 			G.BindTexture(GL_TEXTURE_2D, _extraTex[s.Layer - 4]);
 		}
+		if(lvlDepth) { G.Uniform1i(locZb, 0); G.Uniform1i(U("uLvlDepth"), 0); G.Disable(GL_DEPTH_TEST); }
 		if(occlOn) { G.Disable(GL_DEPTH_TEST); G.DepthMask(GL_TRUE); }
 	}
 	G.Uniform1i(locZb, 0); occlOn = false; G.Uniform1i(locBg, 0);

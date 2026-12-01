@@ -310,6 +310,7 @@ void SnesPpu::GetChrData(uint8_t layerIndex, uint8_t column, uint8_t plane) {
   if (plane == 0 && !secondTile) {
     tileData.HdTile = nullptr; // Par défaut, pas de HD
     tileData.HdHash = 0;
+    tileData.TexSlot = 0;
 
     if (SnesHdPackLoader::ActivePack != nullptr) {
       // 1. Lire les pixels en VRAM pour créer le Hash
@@ -339,6 +340,7 @@ void SnesPpu::GetChrData(uint8_t layerIndex, uint8_t column, uint8_t plane) {
 
 		// 4. Interroger le dictionnaire avec les états de symétrie !
 		tileData.HdHash = hash; // diorama SNES (Tile2Obj) : tile reconnue meme sans <tile> dans le pack
+		tileData.TexSlot = SnesHdPackLoader::ActivePack->FindSetTextureSlot(hash, paletteIndex); // <setTexture>
 		tileData.HdTile = SnesHdPackLoader::GetHdTile(hash, paletteIndex, snesBpp,
 																	 false, false, hMirror, vMirror);
 
@@ -2202,6 +2204,12 @@ void SnesPpu::RenderTilemap() {
 	 
 	 //  INJECTION DU CALQUE ---
 	 hdPixel.SourceLayer = layerIndex;
+	 // <setTexture> : case de la tile et position du pixel dans le monde du BG (texture continue, qui defile avec le BG)
+	 hdPixel.TexSlot = tileData[lookupIndex].TexSlot;
+	 if(hdPixel.TexSlot) {
+	   hdPixel.WorldX = (uint16_t)((x + hScrollOriginal) & 0x3FF);
+	   hdPixel.WorldY = (uint16_t)((realY + tileData[lookupIndex].VScroll) & 0x3FF);
+	 }
 
 	 // --- L'INJECTION DE LA PRIORITÉ ---
 	 hdPixel.IsHighPriority = (tilemapData & 0x2000) != 0;
@@ -2233,17 +2241,20 @@ void SnesPpu::RenderTilemap() {
     if (color > 0) {
       uint16_t rgbColor = GetRgbColor<bpp, directColorMode, basePaletteOffset>(
           paletteIndex, color);
-      // Diorama SNES (doc 59) : pixel de ce BG releve meme s'il perd contre une source plus prioritaire
-      if (_hdDioRec && drawMain && !ProcessMaskWindow<layerIndex>(mainWindowCount, x)) {
+      // Diorama SNES (doc 59) : pixel de ce BG releve meme s'il perd contre une source plus prioritaire ; un BG present seulement
+      // sur l'ecran secondaire (Zelda 3 : etage du bas des donjons, melange par le color math) est releve aussi
+      if (_hdDioRec && ((drawMain && !ProcessMaskWindow<layerIndex>(mainWindowCount, x)) ||
+                        (!drawMain && drawSub && !ProcessMaskWindow<layerIndex>(subWindowCount, x)))) {
         SnesHdDioPixel& dp = _hdDioLine[layerIndex][x];
         dp.Tile = hdPixel.Tile;
         dp.Color = rgbColor;
         dp.TileX = hdPixel.TileX;
         dp.TileY = hdPixel.TileY;
         dp.Prio = priority;
-        dp.Flags = 1 | (hMirror ? 2 : 0) | (vMirror ? 4 : 0) | ((tilemapData & 0x2000) ? 8 : 0);
+        dp.Flags = 1 | (hMirror ? 2 : 0) | (vMirror ? 4 : 0) | ((tilemapData & 0x2000) ? 8 : 0) | (drawMain ? 0 : 0x10); // 0x10 : ecran secondaire seulement
         dp.Hash = tileData[lookupIndex].HdHash;
         dp.Pal = paletteIndex;
+        dp.TexSlot = hdPixel.TexSlot; dp.WX = hdPixel.WorldX; dp.WY = hdPixel.WorldY; // <setTexture> (remplissage du diorama)
       }
       if (drawMain && (_mainScreenFlags[x] & 0x0F) < priority &&
           !ProcessMaskWindow<layerIndex>(mainWindowCount, x)) {

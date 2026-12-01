@@ -1197,6 +1197,9 @@ struct HdDioramaViewRule
 	float V[4] = { 0, 0, 0, 1 };
 	bool HasTime = false; float Time = 40.0f;     // duree de la transition vers cette vue, en images
 	float FloorMargin = -1.0f;                     // floormargin= : etendue du sol GPU autour de l'ecran (pixels NES) ; -1 = defaut (1024)
+	bool HasH[4] = { false, false, false, false }; // h0= .. h3= (diorama SNES, topDown) : hauteur des couches L0..L3 au-dessus du sol (pixels)
+	float H[4] = { 0, 0, 0, 0 };
+	int LevelDepth = -1; // levelocclusion=on|off (SNES, niveaux) : les sols et murs cachent les sprites ; -1 = defaut (on)
 };
 
 struct SnesHdModelMesh; // glTF (lecteur SNES, SnesHdGltf.cpp)

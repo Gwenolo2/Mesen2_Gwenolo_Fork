@@ -3598,6 +3598,8 @@ void HdPackLoader::ProcessDioramaViewTag(vector<string>& tokens, vector<HdPackCo
 		else if(key == "zoom") { if(!num(0.1f, 4, r.V[3])) return; r.Has[3] = true; }
 		else if(key == "time") { if(!num(0, 1000, r.Time)) return; r.HasTime = true; }
 		else if(key == "floormargin") { if(!num(0, 4096, r.FloorMargin)) return; }
+		else if(key == "levelocclusion") { r.LevelDepth = (val == "off" || val == "0" || val == "false") ? 0 : 1; }
+		else if(key.size() == 2 && key[0] == 'h' && key[1] >= '0' && key[1] <= '3') { const int k = key[1] - '0'; if(!num(-256, 512, r.H[k])) return; r.HasH[k] = true; } // SNES : hauteur de la couche Lk
 		else { logError("DioramaView : option inconnue : " + key + ", ligne ignoree."); return; }
 	}
 	if(_data->DioramaViews.size() >= 16) { logError("DioramaView : 16 regles au plus, ligne ignoree."); return; }

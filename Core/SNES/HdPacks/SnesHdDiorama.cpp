@@ -10,6 +10,7 @@
 // Les blocs de scene (camera, manette, skybox, lumieres, brouillard, nuages, brume) sont des copies de GbHdDiorama.cpp
 // (elles-memes copies de HdNesPack::DioramaGpuStep) : une correction faite cote NES est a reporter ici.
 // =====================================================================================
+#include <array>
 #include "pch.h"
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,10 @@ struct SnesHdDioRuntime
 {
 	std::vector<uint32_t> L[4];
 	std::vector<uint32_t> Fix;
+	// <setTexture> : materiaux par pixel HD de chaque couche (L0..L3, groupes) et lignes ecrites a l'image precedente (a vider)
+	std::vector<uint32_t> Mat[12];
+	uint64_t MatKey = 0; uint32_t MatVer = 0; // releve de l'image des materiaux deja calculee, version (le GPU ne renvoie que si elle change)
+	int MatY0[12] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, MatY1[12] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 	std::vector<uint32_t> G[8]; // groupes <DioramaDepth>{ } (etape 2b)
 	std::vector<uint32_t> Sh;   // G6c : masque des silhouettes qui projettent une ombre (etape 2c)
 	std::vector<int16_t> ShSd;  // regle d'ombre (0..) par pixel SNES, -1 = aucune
@@ -58,6 +63,19 @@ struct SnesHdDioRuntime
 	// topDown (doc 53 / 59 etape 2a)
 	bool TopDown = false;
 	float FloorMargin = -1.0f;
+	// topDown, niveaux : <DioramaView>...,h0=..h3= (hauteur de L0..L3) ; pixel SNES visible : couche (0..3), groupe (4 + g), 255 = autre ;
+	// groupes presents au pixel (visibles ou remplis dessous, bit g) ; hauteurs des groupes ramp=on (pixels, plan entier)
+	float LayerH[4] = { 0, 0, 0, 0 };
+	bool HasLayerH = false;
+	bool LevelDepth = true;
+	std::vector<uint8_t> LevSd, GrpSd;
+	std::vector<float> Ramp[8];
+	std::string DbgSprKey; // debugpixel=sprite : derniere ligne journalisee
+	std::vector<std::string> DbgPxKey; // debugpixel= : dernier etat journalise de chaque pixel (journal a chaque changement)
+	std::vector<uint8_t> DbgOwn; // debuglayers=on : couche du pixel visible (0..3, 4 + g, 13 fixe, 14 retire)
+	// <DioramaDepth>{ <tile>HASH } sans <tile> HD : groupe retrouve par le hash du releve PPU (palette 255 = toutes)
+	const void* DepthKey = nullptr;
+	std::unordered_map<uint64_t, std::vector<std::pair<uint8_t, uint8_t>>> DepthByHash;
 	std::vector<uint8_t> Foot;   // pied des sprites : 256 octets par ligne SNES (ligne du bas + 1 de la silhouette)
 	std::vector<uint8_t> SprSd;  // pixel SNES visible : 1 = sprite, 2 + g = tile d'un groupe debout (stand=on), 0 = autre (silhouettes)
 	// <DayNight> (etape 3a) : etat des cycles, sortie de l'image, derniere image avancee
@@ -112,7 +130,7 @@ struct SnesHdDioRuntime
 	uint32_t Calls = 0; // appels de SnesHdDioRun (un par image du filtre) : ScreenInfo.FrameNumber est incremente par l'emulation, sur un autre thread
 	size_t AsyncPixels = 0;
 	// journaux (une fois)
-	bool Logged[24] = {};
+	bool Logged[32] = {};
 };
 
 void SnesHdDioRuntimeDeleter::operator()(SnesHdDioRuntime* p) const { delete p; }
@@ -230,10 +248,15 @@ namespace {
 		// <DioramaView> (doc 53) : derniere regle vraie -> vue topDown (pitch, zoom, time) ; aucune : vue side
 		rt.TopDown = false;
 		rt.FloorMargin = -1.0f;
+		rt.HasLayerH = false;
+		rt.LevelDepth = true;
+		for(int k = 0; k < 4; k++) rt.LayerH[k] = 0.0f;
 		for(const HdDioramaViewRule& r : D.DioramaViews) {
 			if(!CondsOk(r.Conditions)) continue;
 			rt.TopDown = true;
 			if(r.FloorMargin >= 0.0f) rt.FloorMargin = r.FloorMargin;
+			for(int k = 0; k < 4; k++) { if(r.HasH[k]) { rt.LayerH[k] = r.H[k]; rt.HasLayerH = true; } }
+			if(r.LevelDepth >= 0) rt.LevelDepth = r.LevelDepth != 0;
 			for(int i = 0; i < 4; i++) { if(r.Has[i]) v[i] = r.V[i]; }
 			if(r.HasTime) time = r.Time;
 		}
@@ -324,12 +347,15 @@ namespace {
 
 	// Sources de chaque Z (doc 04 : Z = 20 + priorite PPU x 4, +2) selon le mode ; un Z inconnu (fond <background>, overlay,
 	// <setLayersOrder>) prend la source du Z connu juste en dessous. Source : 0..3 BG1..BG4, 4 sprites, 5 fond (backdrop).
-	void BuildZTable(int bgMode, bool bg3Prio, int8_t* zSrc, uint8_t* zSub, bool* ppuZ)
+	// remap (4 valeurs ou nullptr) : <setLayersOrder> actif, Z de BG1..BG4 (+2 si tile prioritaire) ; zAlt : source qui avait deja ce Z
+	// (sprite, fond, autre BG), -1 = aucune : le pixel est rendu a cette source si le BG n'est pas releve a cet endroit
+	void BuildZTable(int bgMode, bool bg3Prio, int8_t* zSrc, uint8_t* zSub, bool* ppuZ, const uint8_t* remap = nullptr, int8_t* zAlt = nullptr)
 	{
 		int8_t known[256];
 		uint8_t sub[256];
 		memset(known, -1, sizeof(known));
 		memset(sub, 0, sizeof(sub));
+		if(zAlt) memset(zAlt, -1, 256);
 		auto put = [&](int src, int s, int p) {
 			const int z = 20 + p * 4;
 			if(z + 2 < 256) { known[z] = (int8_t)src; known[z + 2] = (int8_t)src; sub[z] = (uint8_t)s; sub[z + 2] = (uint8_t)s; }
@@ -351,11 +377,25 @@ namespace {
 				break;
 		}
 		for(int k = 0; k < 4; k++) put(4, k, spr[k]);
+		if(remap) {
+			// <setLayersOrder> : les tiles du BG k sont dessinees a remap[k] (+2 si prioritaires) ; ce Z peut deja etre celui d'un sprite,
+			// du fond (20) ou d'un autre BG : la source d'avant est gardee comme alternative
+			const int nBg = bgMode == 0 ? 4 : (bgMode == 1 ? 3 : 2);
+			for(int k = 0; k < nBg; k++) {
+				for(int h = 0; h < 2; h++) {
+					const int z = (int)remap[k] + h * 2;
+					if(z <= 0 || z >= 256) continue;
+					const int8_t prev = (z == 20 && known[z] < 0) ? 5 : known[z];
+					if(zAlt && prev >= 0 && prev != k) zAlt[z] = prev;
+					known[z] = (int8_t)k; sub[z] = (uint8_t)h;
+				}
+			}
+		}
 		for(int z = 0; z < 256; z++) ppuZ[z] = known[z] >= 0; // Z d'une tile BG ou d'un sprite (pas le fond)
 		int8_t last = 5;
 		uint8_t lastSub = 0;
 		for(int z = 0; z < 256; z++) {
-			if(z == 0 || z == 20) { known[z] = 5; sub[z] = 0; } // fond : Z 0 (rien de dessine) et 20 (priorite 0)
+			if(z == 0 || (z == 20 && known[z] < 0)) { known[z] = 5; sub[z] = 0; } // fond : Z 0 (rien de dessine) et 20 (priorite 0)
 			if(known[z] >= 0) { last = known[z]; lastSub = sub[z]; }
 			zSrc[z] = last; zSub[z] = lastSub;
 		}
@@ -419,7 +459,18 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	int8_t zSrc[256];
 	uint8_t zSub[256];
 	bool ppuZ[256];
-	BuildZTable(f.BgMode, f.Bg3Priority, zSrc, zSub, ppuZ);
+	// <setLayersOrder> actif (premiere regle vraie, comme le filtre) : Z des BG remplaces
+	uint8_t remapZ[4] = {};
+	bool remapOn = false;
+	for(auto& lo : pack.LayerOrders) {
+		if(!lo.MatchesCondition(0, 0, nullptr)) continue;
+		for(int k = 0; k < 4; k++) remapZ[k] = lo.ZIndexBg[k];
+		remapOn = true;
+		break;
+	}
+	int8_t zAlt[256];
+	BuildZTable(f.BgMode, f.Bg3Priority, zSrc, zSub, ppuZ, remapOn ? remapZ : nullptr, zAlt);
+	if(remapOn) LogOnce(rt, 13, "<setLayersOrder> actif : Z des BG remplaces (BG1 " + std::to_string(remapZ[0]) + ", BG2 " + std::to_string(remapZ[1]) + ", BG3 " + std::to_string(remapZ[2]) + ") ; Z partages avec un sprite ou le fond departages par le releve PPU");
 	// <background> du pack : un Z qui n'est pas celui d'une tile BG ou d'un sprite suit la couche du BG d'ancrage du fond (masterLayer)
 	uint8_t bgMaster[256] = {};
 	for(const auto& bgp : pack.Backgrounds) {
@@ -466,13 +517,56 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	const int nG = (int)std::min<size_t>(D.DioramaDepthGroups.size(), 8);
 	for(int g = 0; g < nG; g++) { if(rt.G[g].size() != pixels) { rt.G[g].assign(pixels, 0u); rt.RowUsed[5 + g].assign(H, 0); } }
 	// groupe d'une tile relevee par la PPU (1..nG), 0 = aucun
+	if(rt.DepthKey != (const void*)&dio) {
+		rt.DepthKey = (const void*)&dio;
+		rt.DepthByHash.clear();
+		for(const SnesHdDiorama::DepthTile& dt : dio.DepthTiles) {
+			if(dt.Group >= 1 && dt.Group <= 8) rt.DepthByHash[dt.Hash].push_back({ dt.AnyPalette ? (uint8_t)255 : (uint8_t)dt.Palette, (uint8_t)dt.Group });
+		}
+	}
 	auto groupOf = [&](const SnesHdDioPixel& r) -> int {
-		return ((r.Flags & 1) && r.Tile && r.Tile->DioGroup >= 1 && r.Tile->DioGroup <= nG) ? r.Tile->DioGroup : 0;
+		if(!(r.Flags & 1)) return 0;
+		if(r.Tile) return (r.Tile->DioGroup >= 1 && r.Tile->DioGroup <= nG) ? r.Tile->DioGroup : 0;
+		// tile sans <tile> HD : hash releve par la PPU (meme hash que le constructeur de packs)
+		if(!r.Hash || rt.DepthByHash.empty()) return 0;
+		auto it = rt.DepthByHash.find(r.Hash);
+		if(it == rt.DepthByHash.end()) return 0;
+		for(const auto& pg : it->second) { if((pg.first == 255 || pg.first == r.Pal) && pg.second <= nG) return pg.second; }
+		return 0;
 	};
 	if(rt.SprSd.size() != (size_t)sdW * sdH) rt.SprSd.assign((size_t)sdW * sdH, 0);
+	if(dio.DebugLayers) rt.DbgOwn.assign((size_t)sdW * sdH, 255);
+	bool anyRamp = false;
+	for(int g = 0; g < nG; g++) anyRamp = anyRamp || dio.GroupRamp[g];
+	anyRamp = (anyRamp || rt.HasLayerH) && rt.TopDown; // niveaux : aussi pour la hauteur du sol sous les sprites
+	if(anyRamp) { rt.LevSd.assign((size_t)sdW * sdH, 255); rt.GrpSd.assign((size_t)sdW * sdH, 0); }
 	const bool disT = pack.DisableOriginalTiles, disS = pack.DisableOriginalSprites;
 	auto recColor = [&](int s, const SnesHdDioPixel& r, uint32_t u, uint32_t v) -> uint32_t {
 		const bool spr = s == 4;
+		// <setTexture> : tile de BG texturee (regle active cette image) -> couleur de la texture, comme dans l'image 2D (sous un sprite,
+		// la camera tournee ne montre plus le dessin d'origine)
+		if(!spr && r.TexSlot && r.TexSlot <= f.SetTexN && f.SetTex && f.SetTex[r.TexSlot - 1]) {
+			const SnesHdSetTextureInfo& tr = *f.SetTex[r.TexSlot - 1];
+			// cache par fil et par BG : ligne de S pixels HD du dernier pixel SNES demande (le remplissage parcourt les pixels HD un par un)
+			struct TexCache { const SnesHdSetTextureInfo* R = nullptr; uint32_t Wx = 0xFFFFFFFFu, Wy = 0, V = 0, Fr = 0, S = 0; uint32_t Col[16]; };
+			thread_local TexCache tcacheArr[4];
+			TexCache& tcache = tcacheArr[s & 3];
+			uint32_t tc;
+			if(S <= 16) {
+				if(tcache.R != &tr || tcache.Wx != r.WX || tcache.Wy != r.WY || tcache.V != v || tcache.Fr != f.FrameNumber || tcache.S != S) {
+					SnesHdSetTexRow(tr, r.WX, r.WY, v, S, f.FrameNumber, tcache.Col);
+					tcache.R = &tr; tcache.Wx = r.WX; tcache.Wy = r.WY; tcache.V = v; tcache.Fr = f.FrameNumber; tcache.S = S;
+				}
+				tc = tcache.Col[u];
+			} else tc = SnesHdSetTexSample(tr, r.WX, r.WY, u, v, S, f.FrameNumber);
+			const uint32_t a = (uint32_t)((float)(tc >> 24) * tr.Alpha + 0.5f);
+			if(a >= 255) return tc | 0xFF000000u;
+			const uint32_t base = f.Palette[r.Color & 0x7FFF] | 0xFF000000u, ia = 255 - a;
+			const uint32_t rr = (((tc >> 16) & 0xFF) * a + ((base >> 16) & 0xFF) * ia) / 255;
+			const uint32_t gg = (((tc >> 8) & 0xFF) * a + ((base >> 8) & 0xFF) * ia) / 255;
+			const uint32_t bb = ((tc & 0xFF) * a + (base & 0xFF) * ia) / 255;
+			return 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+		}
 		if(r.Tile && r.Tile->IsDisabled) return 0;
 		if(r.Tile && !r.Tile->HdTileData.empty()) {
 			const bool hf = (r.Flags & 2) != 0, vf = (r.Flags & 4) != 0;
@@ -762,8 +856,51 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 					}
 				}
 				const uint8_t z = f.Z[i];
-				const int src = zSrc[z];
+				int src = zSrc[z];
 				int own = layerOfZ(z);
+				if(zAlt[z] >= 0 && src >= 0 && src < 4 && rec) {
+					// <setLayersOrder> : Z partage (BG remplace / sprite ou fond) : le BG n'est pas releve ici -> l'autre source
+					const int sxz = (int)(hx / S) - f.DstX + f.SrcX;
+					// seulement si l'autre source est la (sprite releve, ou fond) : les bords HD d'une tile qui depassent son dessin SD (contour du
+					// HUD) restent a leur BG au lieu de devenir de faux sprites debout
+					const int alt = zAlt[z];
+					const bool altHere = alt == 5 || (alt >= 0 && alt < 5 && sxz >= 0 && sxz < 256 && (rec[(size_t)alt * 256 + sxz].Flags & 1));
+					if(altHere && sxz >= 0 && sxz < 256 && !(rec[(size_t)src * 256 + sxz].Flags & 1)) {
+						src = zAlt[z];
+						own = src == 4 ? sprLayer[rec[(size_t)4 * 256 + sxz].OamPrio & 3] : layerOf(src, zSub[z]);
+					}
+				}
+				bool noFixFill = false; // bord SD d'une tile d'interface : l'interface n'est pas remplie a ce pixel
+				bool sprHole = false;   // trou d'un sprite HD : le pixel SD du sprite n'est pas remis dans sa couche
+				if(src == 5 && rec) {
+					// fond a l'ecran principal, mais un BG de l'ecran secondaire est releve ici (Zelda 3 : etage du bas des donjons, affiche par
+					// le color math) : le pixel est a ce BG (sa couche, son groupe de murs), pas au fond
+					const int sxb = (int)(hx / S) - f.DstX + f.SrcX;
+					bool sdFix = false; // un BG de l'ecran principal range en fixed (interface) a un pixel SD ici
+					for(int sb = 0; sxb >= 0 && sxb < 256 && sb < 4 && !sdFix; sb++) {
+						const SnesHdDioPixel& rb = rec[(size_t)sb * 256 + sxb];
+						sdFix = (rb.Flags & 1) && !(rb.Flags & 0x10) && layerOf(sb, (rb.Flags & 8) ? 1 : 0) == SnesHdDioFixed;
+					}
+					if(sdFix) {
+						// fond visible la ou une tile d'interface a un pixel SD : bord SD d'une tile remplacee par une tile HD plus petite.
+						// Ni dans le sol (tache noire), ni dans l'interface (trace) : retire ; le sol (ecran secondaire compris) est rempli dessous
+						own = SnesHdDioOff; noFixFill = true;
+					} else if(sxb >= 0 && sxb < 256 && (rec[(size_t)4 * 256 + sxb].Flags & 1)) {
+						// fond visible sous un sprite releve ici : trou d'une tile de sprite HD (transparente la ou le pixel SD etait opaque :
+						// la PPU n'a dessine aucun BG dessous). Pas l'etage du bas : retire comme un pixel off, les couches sont remplies dessous
+						// et le sol est cherche comme sous un sprite (Link en haut de l'escalier creusait un V dans les marches)
+						own = SnesHdDioOff; sprHole = true;
+					} else if(sxb >= 0 && sxb < 256) {
+						int best = -1, bestZ = -1, bestHi = 0;
+						for(int sb = 0; sb < 4; sb++) {
+							const SnesHdDioPixel& rb = rec[(size_t)sb * 256 + sxb];
+							if(!(rb.Flags & 1) || !(rb.Flags & 0x10)) continue; // seulement un BG de l'ecran secondaire (pas les bords SD du HUD)
+							const int hib = (rb.Flags & 8) ? 1 : 0, zb = 20 + rb.Prio * 4 + hib * 2;
+							if(zb > bestZ) { bestZ = zb; best = sb; bestHi = hib; }
+						}
+						if(best >= 0) { src = best; own = layerOf(best, bestHi); }
+					}
+				}
 				if(src == 4 && f.OwnSl && f.OwnSl[i]) { const int sl = slotLay(f.OwnSl[i]); if(sl >= 0) own = sl; } // <DioramaSprites>tile=
 				// Tile2Obj / Sprite2Obj : source visible remplacee par un objet 3D -> retiree (comme off), le dessous remplit les couches
 				const int snesXh = (int)(hx / S) - f.DstX + f.SrcX;
@@ -779,7 +916,11 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				// groupe <DioramaDepth> de la tile visible : capture du filtre (tile HD opaque qui a pose ce pixel), sinon releve PPU
 				int ownG = 0;
 				if(nG > 0 && src < 5) {
-					if(f.OwnG) ownG = f.OwnG[i] <= nG ? f.OwnG[i] : 0;
+					if(f.OwnG) {
+						ownG = f.OwnG[i] <= nG ? f.OwnG[i] : 0;
+						// tile visible sans <tile> HD (dessinee en SD) : groupe par son hash
+						if(ownG == 0 && rec && snesXo >= 0 && snesXo < 256 && !rec[(size_t)src * 256 + snesXo].Tile) ownG = groupOf(rec[(size_t)src * 256 + snesXo]);
+					}
 					else if(rec && snesXo >= 0 && snesXo < 256) ownG = groupOf(rec[(size_t)src * 256 + snesXo]);
 				}
 				// Couche montee : une source vraiment SOUS le pixel visible (Z plus petit, d'apres le releve PPU ou les fonds du pack) placee
@@ -858,16 +999,60 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				// tile visible est partie dans un groupe, sa couche d'origine est remplie aussi (sol sous un buisson du groupe)
 				const int snesX = (int)(hx / S) - f.DstX + f.SrcX;
 				const int fillRank = (ownG > 0 && own != SnesHdDioOff && own != SnesHdDioFixed) ? ownRank + 1 : ownRank;
+				// niveaux : sol juste sous un sprite / l'interface = la source qui serait visible sans lui (ecran principal d'abord, puis
+				// l'ecran secondaire), pas toutes les sources remplies dessous (les murs caches sous l'etage du haut deformaient la pente)
+				int undL = -1, undG = 0;
+				const bool undWant = anyRamp && hx % S == S / 2 && v == S / 2 && (own == SnesHdDioOff || own == SnesHdDioFixed || (ownG == 0 && own < 4 && !((flatPre >> own) & 1u)));
+				if(undWant) {
+					// toutes les sources sous le pixel, quel que soit leur rang : un sprite range dans une couche basse (Link en L1 dans
+					// l'escalier) est pourtant dessine par-dessus l'etage du haut ; limite au rang du sprite, le sol trouve etait L0
+					// (etage du bas) et creusait la pente autour de lui
+					int us[SnesHdDioSources + 4], ul[SnesHdDioSources + 4], uz[SnesHdDioSources + 4], ug[SnesHdDioSources + 4], un = 0;
+					auto addU = [&](int s, int lay, int zc, int grp) {
+						if(lay == SnesHdDioOff || lay == SnesHdDioFixed) return; // l'interface n'est pas un sol
+						int j = un++;
+						while(j > 0 && uz[j - 1] < zc) { us[j] = us[j - 1]; ul[j] = ul[j - 1]; uz[j] = uz[j - 1]; ug[j] = ug[j - 1]; j--; }
+						us[j] = s; ul[j] = lay; uz[j] = zc; ug[j] = grp;
+					};
+					for(int q = 0; q < rs.n; q++) { if(rs.s[q] != src && rs.s[q] != 4) addU(rs.s[q], rs.lay[q], rs.zc[q], rs.grp[q]); }
+					for(int m = 0; f.BgCol && m < 4; m++) { if(!(f.BgPileMask & (1u << m))) continue;
+						const size_t bi = (size_t)m * pixels + i;
+						if(f.BgZ[bi] == z || !(f.BgCol[bi] >> 24)) continue;
+						addU(5 + m, layerOfZ(f.BgZ[bi]), f.BgZ[bi], 0);
+					}
+					const int sxU = (int)(hx / S) - f.DstX + f.SrcX;
+					// niveaux : parmi les sources opaques sous le sprite, la plus HAUTE (l'etage du haut recouvre celui du bas ; un mur en pente
+					// compte a mi-hauteur entre les niveaux : devant l'etage du bas il gagne, sous l'etage du haut il perd). La priorite PPU et
+					// l'ecran principal / secondaire ne suffisaient pas : BG1 (etage du bas) a une priorite plus forte que BG2 et n'est pas
+					// toujours marque « ecran secondaire seulement » (fenetres), il etait pris sous Link en haut de l'escalier
+					float hLo = 1e9f, hHi = -1e9f;
+					for(int k = 0; k < 4; k++) { if((flatPre >> k) & 1u) { hLo = std::min(hLo, rt.LayerH[k]); hHi = std::max(hHi, rt.LayerH[k]); } }
+					if(hHi < hLo) { hLo = 0.0f; hHi = 0.0f; }
+					float bestH = -1e9f; int bestZ = -1;
+					for(int k = 0; k < un; k++) {
+						const bool okX = rec && sxU >= 0 && sxU < 256;
+						if(us[k] < 5 && !okX) continue;
+						float hk;
+						if(ug[k] > 0 && ug[k] <= nG) hk = dio.GroupRamp[ug[k] - 1] ? (hLo + hHi) * 0.5f : std::max(0.0f, -D.DioramaDepthGroups[(size_t)(ug[k] - 1)].Z);
+						else if(ul[k] >= 0 && ul[k] < 4 && ((flatPre >> ul[k]) & 1u)) hk = rt.LayerH[ul[k]];
+						else continue; // couche de sprites : pas un sol
+						if(hk < bestH || (hk == bestH && uz[k] <= bestZ)) continue;
+						const uint32_t col = us[k] >= 5 ? f.BgCol[(size_t)(us[k] - 5) * pixels + i] : recColor(us[k], rec[(size_t)us[k] * 256 + sxU], hx % S, v);
+						if(!(col >> 24)) continue;
+						bestH = hk; bestZ = uz[k]; undL = ul[k]; undG = ug[k];
+					}
+				}
 				if(fillRank > 0) {
 					// candidats : sources PPU (0..4) et fonds <background> du pack (5), tries par Z decroissant (Z = 20 + priorite x 4, +2)
 					int cs[SnesHdDioSources + 4], cl[SnesHdDioSources + 4], cz[SnesHdDioSources + 4], cg[SnesHdDioSources + 4], n = 0;
 					auto addCand = [&](int s, int lay, int zc, int grp) {
 						if(lay == SnesHdDioOff || RankOf(lay) >= fillRank) return;
+						if(noFixFill && lay == SnesHdDioFixed) return;
 						int j = n++;
 						while(j > 0 && cz[j - 1] < zc) { cs[j] = cs[j - 1]; cl[j] = cl[j - 1]; cz[j] = cz[j - 1]; cg[j] = cg[j - 1]; j--; }
 						cs[j] = s; cl[j] = lay; cz[j] = zc; cg[j] = (lay == SnesHdDioFixed) ? 0 : grp;
 					};
-					for(int q = 0; q < rs.n; q++) { if(rs.s[q] != src) addCand(rs.s[q], rs.lay[q], rs.zc[q], rs.grp[q]); }
+					for(int q = 0; q < rs.n; q++) { if(rs.s[q] != src && !(sprHole && rs.s[q] == 4)) addCand(rs.s[q], rs.lay[q], rs.zc[q], rs.grp[q]); }
 					for(int m = 0; f.BgCol && m < 4; m++) { if(!(f.BgPileMask & (1u << m))) continue; // fonds du pack : une pile par BG d'ancrage (candidat 5 + m)
 						const size_t bi = (size_t)m * pixels + i;
 						if(f.BgZ[bi] == z || !(f.BgCol[bi] >> 24)) continue;
@@ -895,6 +1080,37 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 					td = (std::min<uint32_t>(na, 255) << 24) | rb | g;
 					if(trLayer == SnesHdDioFixed) fixRow = true;
 				}
+				if(dio.DebugLayers) {
+					// debuglayers=on : teinte de chaque couche (moitie couleur, moitie dessin)
+					auto tint = [](uint32_t& c, uint32_t t) { if(!(c >> 24)) return; const uint32_t a = c >> 24;
+						const uint32_t tr = ((t >> 16) & 0xFF) * a / 255, tg = ((t >> 8) & 0xFF) * a / 255, tb = (t & 0xFF) * a / 255;
+						c = (c & 0xFF000000u) | (((((c >> 16) & 0xFF) + tr) / 2) << 16) | (((((c >> 8) & 0xFF) + tg) / 2) << 8) | (((c & 0xFF) + tb) / 2); };
+					tint(lv[0], 0xFF2020); tint(lv[1], 0x20FF20); tint(lv[2], 0x2040FF); tint(lv[3], 0xFFFF20);
+					for(int g = 0; g < nG; g++) tint(gv[g], 0xFF20FF);
+					tint(fx, 0x20FFFF);
+					if(hx % S == S / 2 && v == S / 2 && hx / S < sdW && hy / S < sdH && rt.DbgOwn.size() == (size_t)sdW * sdH)
+						rt.DbgOwn[(size_t)(hy / S) * sdW + hx / S] = (own == SnesHdDioOff) ? 14 : (own == SnesHdDioFixed ? 13 : (ownG > 0 ? (uint8_t)(4 + ownG - 1) : (uint8_t)own));
+				}
+				if(anyRamp && hx % S == S / 2 && v == S / 2 && hx / S < sdW && hy / S < sdH) {
+					// topDown, niveaux : niveau du pixel visible et groupes presents (pour les hauteurs des groupes ramp=on)
+					const size_t si = (size_t)(hy / S) * sdW + hx / S;
+					// niveau du sol a ce pixel : sous un sprite, l'interface ou une source retiree, la couche a plat la plus haute remplie dessous
+					// (un sprite n'est pas un sol : il deformait la pente des murs autour de lui et la faisait passer devant lui)
+					uint8_t lvSd = 255;
+					if(ownG > 0 && own != SnesHdDioOff && own != SnesHdDioFixed) lvSd = (uint8_t)(4 + ownG - 1);
+					else if(own >= 0 && own < 4 && ((flatPre >> own) & 1u)) lvSd = (uint8_t)own;
+					else if(undG > 0) lvSd = (uint8_t)(4 + undG - 1);
+					else if(undL >= 0 && undL < 4 && ((flatPre >> undL) & 1u)) lvSd = (uint8_t)undL;
+					else { for(int k = 3; k >= 0; k--) { if(((flatPre >> k) & 1u) && (lv[k] >> 24)) { lvSd = (uint8_t)k; break; } } }
+					rt.LevSd[si] = lvSd;
+					uint8_t gb = 0;
+					// groupe visible ; groupe rempli dessous seulement sous un sprite / l'interface (pas sous un sol d'etage : les murs caches
+					// sous l'etage du haut, releves sur l'ecran secondaire, allongeraient la bande et deformeraient la pente)
+					if(ownG > 0) gb = (uint8_t)(1u << (ownG - 1));
+					else if(undG > 0) gb = (uint8_t)(1u << (undG - 1)); // sous un sprite : seulement le groupe juste dessous
+					else if(undL < 0 && (own == SnesHdDioOff || own == SnesHdDioFixed || (own < 4 && !((flatPre >> own) & 1u)))) { for(int g = 0; g < nG; g++) { if(gv[g] >> 24) gb |= (uint8_t)(1u << g); } }
+					rt.GrpSd[si] = gb;
+				}
 				if(!sky && !(lv[0] >> 24)) lv[0] = bdc; // L0 sans trou : couleur du fond de la ligne
 				// empreintes de la ligne SNES (envoi partiel) et L0 d'une seule couleur
 				for(int k = 0; k < 4; k++) hsh[k] = (hsh[k] ^ lv[k]) * 16777619u;
@@ -918,6 +1134,69 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	if(nBands > 1) f.Pool->Run(nBands, [&](int t) { build(t); });
 	else build(0);
 	const auto tBuilt = std::chrono::steady_clock::now();
+	if(dio.DebugLayers && (rt.Calls % 120) == 1 && rt.DbgOwn.size() == (size_t)sdW * sdH) {
+		// journal : affectation des sources et nombre de pixels SNES visibles par couche
+		int cnt[16] = {};
+		for(uint8_t o : rt.DbgOwn) if(o < 16) cnt[o]++;
+		auto ln = [](int l) -> std::string { return l < 0 ? "?" : (l >= 100 ? "groupe " + std::to_string(l - 99) : (l == SnesHdDioOff ? "off" : (l == SnesHdDioFixed ? "fixe" : ("L" + std::to_string(l))))); };
+		std::string m = "[HD-SNES-DIORAMA] debuglayers : mode " + std::to_string(f.BgMode) + (f.Bg3Priority ? " (BG3 prioritaire)" : "") + " ;";
+		for(int b = 0; b < 4; b++) m += " BG" + std::to_string(b + 1) + "=" + ln(bgLayer[b][0]) + (bgLayer[b][1] != bgLayer[b][0] ? "/" + ln(bgLayer[b][1]) : std::string());
+		m += " ; sprites prio0..3=" + ln(sprLayer[0]) + "," + ln(sprLayer[1]) + "," + ln(sprLayer[2]) + "," + ln(sprLayer[3]);
+		m += " ; pixels visibles : L0 " + std::to_string(cnt[0]) + ", L1 " + std::to_string(cnt[1]) + ", L2 " + std::to_string(cnt[2]) + ", L3 " + std::to_string(cnt[3]);
+		int ng = 0; for(int g = 0; g < 8; g++) ng += cnt[4 + g];
+		m += ", groupes " + std::to_string(ng) + ", fixe " + std::to_string(cnt[13]) + ", retire " + std::to_string(cnt[14]);
+		m += std::string(" ; vue ") + (rt.TopDown ? "topDown" : "side");
+		if(rt.TopDown) m += " h=" + std::to_string((int)rt.LayerH[0]) + "," + std::to_string((int)rt.LayerH[1]) + "," + std::to_string((int)rt.LayerH[2]) + "," + std::to_string((int)rt.LayerH[3]);
+		MessageManager::Log(m);
+	}
+	if(dio.DebugLayers && !dio.DebugPx.empty() && rt.DbgOwn.size() == (size_t)sdW * sdH) {
+		auto ln = [](int l) -> std::string { return l < 0 ? "?" : (l >= 100 ? "groupe " + std::to_string(l - 99) : (l == SnesHdDioOff ? "off" : (l == SnesHdDioFixed ? "fixe" : ("L" + std::to_string(l))))); };
+		// debugpixel=X:Y : ecrit a CHAQUE image ou l'etat du pixel change (source, sprite present, sol, bande, pente), pas toutes les
+		// 120 images : un passage de Link (escalier, sans pouvoir s'arreter) est releve image par image
+		if(rt.DbgPxKey.size() != dio.DebugPx.size()) rt.DbgPxKey.assign(dio.DebugPx.size(), std::string());
+		size_t dpi = (size_t)-1;
+		// debugpixel=X:Y : Z du pixel HD central, source et couche retenues, sources relevees par la PPU (avant le test de priorite)
+		static const char* kSrcN[6] = { "BG1", "BG2", "BG3", "BG4", "sprite", "fond" };
+		for(const auto& pt : dio.DebugPx) {
+			dpi++;
+			const int sx = pt.first, sy = pt.second;
+			if(sx < 0 || sx >= 256 || sy < 0 || sy >= 239) continue;
+			const int cx = sx - f.SrcX + f.DstX, cy = sy - f.SrcY + f.DstY;
+			if(cx < 0 || cy < 0 || (uint32_t)cx >= sdW || (uint32_t)cy >= sdH) continue;
+			const size_t hi0 = (size_t)(cy * (int)S + (int)S / 2) * W + (size_t)(cx * (int)S + (int)S / 2);
+			const uint8_t z = f.Z[hi0];
+			const int src = zSrc[z];
+			char b[160];
+			snprintf(b, sizeof(b), "[HD-SNES-DIORAMA] pixel %d,%d : Z %d -> %s, couche %s ; releve :", sx, sy, (int)z, (src >= 0 && src < 6) ? kSrcN[src] : "?", ln(rt.DbgOwn.size() > (size_t)cy * sdW + cx && rt.DbgOwn[(size_t)cy * sdW + cx] < 16 ? (rt.DbgOwn[(size_t)cy * sdW + cx] == 13 ? SnesHdDioFixed : (rt.DbgOwn[(size_t)cy * sdW + cx] == 14 ? SnesHdDioOff : (rt.DbgOwn[(size_t)cy * sdW + cx] >= 4 ? 100 + rt.DbgOwn[(size_t)cy * sdW + cx] - 4 : rt.DbgOwn[(size_t)cy * sdW + cx]))) : -1).c_str());
+			std::string d = b;
+			const SnesHdDioPixel* rec = f.Rec + (size_t)sy * SnesHdDioSources * 256;
+			for(int s = 0; s < (int)SnesHdDioSources; s++) {
+				const SnesHdDioPixel& r = rec[(size_t)s * 256 + sx];
+				if(!(r.Flags & 1)) continue;
+				const bool hi = s < 4 ? (r.Flags & 8) != 0 : r.OamPrio >= 2;
+				const int lay = s < 4 ? bgLayer[s][hi ? 1 : 0] : sprLayer[r.OamPrio & 3];
+				char e[200];
+				snprintf(e, sizeof(e), " [%s prio%d%s Z%d couche %s pal %d couleur %04X hash %016llX%s]", kSrcN[s], (int)r.Prio, hi ? " haut" : "", 20 + (int)r.Prio * 4 + (hi ? 2 : 0),
+					ln(lay).c_str(), (int)r.Pal, (unsigned)r.Color, (unsigned long long)r.Hash, r.Tile ? " HD" : "");
+				d += e;
+			}
+			std::string key = std::to_string((int)z) + (rec[(size_t)4 * 256 + sx].Flags & 1 ? "S" : "-");
+			{ // niveaux : sol retenu a ce pixel (LevSd), groupes de la bande de pente (GrpSd), hauteur de pente (image precedente)
+				const size_t k = (size_t)cy * sdW + cx;
+				if(rt.LevSd.size() == (size_t)sdW * sdH) {
+					key += "/" + std::to_string((int)rt.LevSd[k]) + "/" + std::to_string((int)rt.GrpSd[k]);
+					for(int g = 0; g < nG; g++) { if(rt.Ramp[g].size() == (size_t)sdW * sdH) key += "/" + std::to_string((int)(rt.Ramp[g][k] + 0.5f)); }
+					const uint8_t lv = rt.LevSd[k];
+					d += " ; sol " + (lv < 4 ? "L" + std::to_string(lv) : (lv < 12 ? "groupe " + std::to_string(lv - 3) : std::string("?")));
+					d += ", bande (bit n = groupe n+1) " + std::to_string(rt.GrpSd[k]);
+					for(int g = 0; g < nG; g++) { if(rt.Ramp[g].size() == (size_t)sdW * sdH) d += ", pente g" + std::to_string(g + 1) + " " + std::to_string((int)(rt.Ramp[g][k] + 0.5f)); }
+				}
+			}
+			if(key == rt.DbgPxKey[dpi]) continue;
+			rt.DbgPxKey[dpi] = key;
+			MessageManager::Log("image " + std::to_string(rt.Calls) + " " + d);
+		}
+	}
 	// envoi partiel : une ligne SNES n'est renvoyee au GPU que si son empreinte a change (premiere image, taille changee : tout)
 	{
 		const bool valid = rt.HashValid && rt.HashW == W && rt.HashH == H;
@@ -988,7 +1267,10 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	// topDown : pour une couche a plat, le Z du GPU est une HAUTEUR (positif = au-dessus du sol) et les plans a plat sont dessines du plus
 	// bas au plus haut. Les z0..z3 de <Diorama> (profondeurs de la vue side) souleveraient le sol (z1=24) au-dessus des toits : les
 	// couches a plat sont empilees selon leur rang (L0 < L1 < L2 < L3) a des hauteurs quasi nulles.
-	if(td) { for(int k = 0; k < 4; k++) { if((scene.FlatMask >> k) & 1u) scene.PlaneZ[k] = 0.01f * (float)k; } }
+	if(td) { for(int k = 0; k < 4; k++) { if((scene.FlatMask >> k) & 1u) scene.PlaneZ[k] = rt.LayerH[k] + 0.01f * (float)k; } }
+	if(td) { for(int k = 0; k < 4; k++) scene.StandH[k] = rt.LayerH[k]; } // niveaux : sprites debout sur le sol de leur couche
+	scene.HComp = td && rt.HasLayerH;
+	scene.LevelDepth = rt.LevelDepth;
 	if(td && rt.FloorMargin >= 0.0f) scene.BgMargin = rt.FloorMargin;
 	if(td) { // pied des sprites : silhouettes de pixels de sprite qui se touchent (meme calcul que le NES / Game Boy)
 		const int rows = (int)sdH, cols = (int)std::min<uint32_t>(sdW, 256);
@@ -996,6 +1278,8 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		int standN[8] = {};
 		auto typeAt = [&](int r, int x) { return rt.SprSd[(size_t)r * sdW + x]; };
 		std::vector<int> stack, comp;
+		struct SprBox { int x0, x1, y0, y1, fv; };
+		std::vector<SprBox> sprBox;
 		for(int r = 0; r < rows; r++) {
 			for(int x = 0; x < cols; x++) {
 				const int i0 = (r << 8) | x;
@@ -1019,15 +1303,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				const uint8_t fv = (uint8_t)std::min(255, maxR + 1);
 				for(int c : comp) rt.Foot[c] = fv;
 				if(ty == 1) {
-					scene.SpriteBlobTotal++;
-					if(scene.SpriteBlobN < 16) { // ombres : 16 silhouettes (tableau du shader)
-						float* b = scene.SpriteBlob[scene.SpriteBlobN++];
-						b[0] = (float)minX; b[1] = (float)(maxX + 1); b[2] = (float)r; b[3] = (float)(maxR + 1);
-					}
-					if(scene.SpriteBlobXN < 64) { // sprites debout : 64 silhouettes (au-dela : couche entiere, decalage visible)
-						float* b = scene.SpriteBlobX[scene.SpriteBlobXN++];
-						b[0] = (float)minX; b[1] = (float)(maxX + 1); b[2] = (float)r; b[3] = (float)(maxR + 1);
-					}
+					sprBox.push_back({ minX, maxX + 1, r, maxR + 1, fv });
 				} else {
 					const int g = ty - 2;
 					if(standN[g] < 64) {
@@ -1035,6 +1311,52 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 						b[0] = (float)minX; b[1] = (float)(maxX + 1); b[2] = (float)r; b[3] = (float)(maxR + 1);
 					}
 					standN[g]++;
+				}
+			}
+		}
+		// silhouettes d'un meme sprite separees par une ligne sans pixel de sprite (tete et corps de Link, bouclier) : regroupees si elles
+		// se chevauchent en x et se suivent en y (ecart de 3 lignes au plus). Le groupe a un seul pied (le plus bas) : les morceaux ne sont
+		// plus poses chacun sur un sol different (tete au niveau du bas, cachee sous l'etage du haut)
+		{
+			const size_t nb = sprBox.size();
+			std::vector<int> par(nb);
+			for(size_t a = 0; a < nb; a++) par[a] = (int)a;
+			auto root = [&](int a) { while(par[a] != a) { par[a] = par[par[a]]; a = par[a]; } return a; };
+			for(size_t a = 0; a < nb; a++) {
+				for(size_t b2 = a + 1; b2 < nb; b2++) {
+					const SprBox& A = sprBox[a]; const SprBox& B = sprBox[b2];
+					if(A.x1 + 1 < B.x0 || B.x1 + 1 < A.x0) continue;
+					if(A.y1 + 3 < B.y0 || B.y1 + 3 < A.y0) continue;
+					const int ra = root((int)a), rb = root((int)b2);
+					if(ra != rb) par[rb] = ra;
+				}
+			}
+			std::vector<SprBox> uni(nb, SprBox{ 0, 0, 0, 0, 0 });
+			std::vector<uint8_t> has(nb, 0);
+			for(size_t a = 0; a < nb; a++) {
+				const int ra = root((int)a); SprBox& U = uni[(size_t)ra]; const SprBox& A = sprBox[a];
+				if(!has[(size_t)ra]) { U = A; has[(size_t)ra] = 1; continue; }
+				U.x0 = std::min(U.x0, A.x0); U.x1 = std::max(U.x1, A.x1); U.y0 = std::min(U.y0, A.y0); U.y1 = std::max(U.y1, A.y1); U.fv = std::max(U.fv, A.fv);
+			}
+			for(size_t a = 0; a < nb; a++) { // pied commun pour les pixels de chaque morceau
+				const SprBox& A = sprBox[a]; const SprBox& U = uni[(size_t)root((int)a)];
+				if(U.fv == A.fv) continue;
+				for(int yy = A.y0; yy < A.y1; yy++) for(int xx = A.x0; xx < A.x1; xx++) {
+					uint8_t& ft = rt.Foot[((size_t)yy << 8) | (size_t)xx];
+					if(ft == (uint8_t)A.fv && typeAt(yy, xx) == 1) ft = (uint8_t)U.fv;
+				}
+			}
+			for(size_t a = 0; a < nb; a++) {
+				if(!has[a]) continue;
+				const SprBox& U = uni[a];
+				scene.SpriteBlobTotal++;
+				if(scene.SpriteBlobN < 16) { // ombres : 16 silhouettes (tableau du shader)
+					float* b = scene.SpriteBlob[scene.SpriteBlobN++];
+					b[0] = (float)U.x0; b[1] = (float)U.x1; b[2] = (float)U.y0; b[3] = (float)U.y1;
+				}
+				if(scene.SpriteBlobXN < 64) { // sprites debout : 64 silhouettes (au-dela : couche entiere, decalage visible)
+					float* b = scene.SpriteBlobX[scene.SpriteBlobXN++];
+					b[0] = (float)U.x0; b[1] = (float)U.x1; b[2] = (float)U.y0; b[3] = (float)U.y1;
 				}
 			}
 		}
@@ -1070,7 +1392,175 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		// du sol en topDown ; z=0 -> pose sur le sol, t= donne alors un volume qui monte)
 		scene.ExtraZ[g] = td ? std::max(0.0f, -grp.Z) + 0.05f : std::max(grp.Z, -0.9f * dist);
 		scene.ExtraThick[g] = grp.T * 8.0f;
+		if(td && dio.GroupRamp[g] && rt.LevSd.size() == (size_t)sdW * sdH) {
+			// ramp=on : hauteur de chaque pixel du groupe = de la hauteur d'un niveau voisin a celle de l'autre, a travers la bande
+			// (axe le plus court dont les deux bouts touchent deux niveaux differents) ; hors du groupe : hauteur du niveau du pixel
+			const int w = (int)sdW, hgt = (int)sdH;
+			std::vector<float>& R = rt.Ramp[g];
+			R.assign((size_t)w * hgt, 0.0f);
+			const uint8_t bit = (uint8_t)(1u << g);
+			auto in = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < hgt && (rt.GrpSd[(size_t)y * w + x] & bit); };
+			auto levH = [&](int x, int y, float& out) -> bool {
+				if(x < 0 || y < 0 || x >= w || y >= hgt) return false;
+				const uint8_t lv = rt.LevSd[(size_t)y * w + x];
+				if(lv < 4) { out = rt.LayerH[lv]; return true; }
+				if(lv >= 4 && lv < 4 + nG) {
+					const int og = lv - 4;
+					if(dio.GroupRamp[og]) return false;
+					out = std::max(0.0f, -D.DioramaDepthGroups[(size_t)og].Z); return true;
+				}
+				return false;
+			};
+			// hauteur de chaque pixel du groupe : distances (dans la bande, 4 voisins) au bord touchant le niveau le plus haut et au bord
+			// touchant le niveau le plus bas de sa bande ; h = bas + (haut - bas) x dBas / (dBas + dHaut). Ne depend pas d'une direction :
+			// murs horizontaux, verticaux, angles et escaliers ; hors du groupe : hauteur du niveau du pixel
+			const size_t np = (size_t)w * hgt;
+			std::vector<int> comp(np, -1), q;
+			std::vector<float> dLo(np, 1e9f), dHi(np, 1e9f);
+			q.reserve(np);
+			for(int y = 0; y < hgt; y++) {
+				for(int x = 0; x < w; x++) {
+					float hv = 0.0f;
+					if(!in(x, y)) { levH(x, y, hv); R[(size_t)y * w + x] = hv; }
+				}
+			}
+			int nComp = 0;
+			for(int y0c = 0; y0c < hgt; y0c++) {
+				for(int x0c = 0; x0c < w; x0c++) {
+					const size_t i0 = (size_t)y0c * w + x0c;
+					if(comp[i0] >= 0 || !in(x0c, y0c)) continue;
+					// bande (composante 4-connexe) et ses bords : hauteurs des niveaux voisins
+					std::vector<int> pix; pix.push_back((int)i0); comp[i0] = nComp;
+					float hMin = 1e9f, hMax = -1e9f;
+					for(size_t k = 0; k < pix.size(); k++) {
+						const int c = pix[k], cx = c % w, cy = c / w;
+						const int nx[4] = { cx - 1, cx + 1, cx, cx }, ny[4] = { cy, cy, cy - 1, cy + 1 };
+						for(int d = 0; d < 4; d++) {
+							if(in(nx[d], ny[d])) { const size_t j = (size_t)ny[d] * w + nx[d]; if(comp[j] < 0) { comp[j] = nComp; pix.push_back((int)j); } continue; }
+							float hv;
+							if(levH(nx[d], ny[d], hv)) { hMin = std::min(hMin, hv); hMax = std::max(hMax, hv); }
+						}
+					}
+					if(hMax < hMin) { for(int c : pix) R[(size_t)c] = 0.0f; nComp++; continue; }
+					if(hMax - hMin < 0.5f) { for(int c : pix) R[(size_t)c] = hMax; nComp++; continue; }
+					const float mid = (hMin + hMax) * 0.5f;
+					// deux parcours en largeur depuis les pixels de la bande qui touchent un niveau haut / bas
+					for(int pass = 0; pass < 2; pass++) {
+						std::vector<float>& dist = pass == 0 ? dLo : dHi;
+						q.clear();
+						for(int c : pix) {
+							const int cx = c % w, cy = c / w;
+							const int nx[4] = { cx - 1, cx + 1, cx, cx }, ny[4] = { cy, cy, cy - 1, cy + 1 };
+							for(int d = 0; d < 4; d++) {
+								float hv;
+								if(in(nx[d], ny[d]) || !levH(nx[d], ny[d], hv)) continue;
+								if((pass == 0) == (hv < mid)) { dist[(size_t)c] = 1.0f; q.push_back(c); break; }
+							}
+						}
+						for(size_t k = 0; k < q.size(); k++) {
+							const int c = q[k], cx = c % w, cy = c / w;
+							const float dn = dist[(size_t)c] + 1.0f;
+							const int nx[4] = { cx - 1, cx + 1, cx, cx }, ny[4] = { cy, cy, cy - 1, cy + 1 };
+							for(int d = 0; d < 4; d++) {
+								if(!in(nx[d], ny[d])) continue;
+								const size_t j = (size_t)ny[d] * w + nx[d];
+								if(comp[j] != nComp || dist[j] <= dn) continue;
+								dist[j] = dn; q.push_back((int)j);
+							}
+						}
+					}
+					for(int c : pix) {
+						const float a = dLo[(size_t)c], b = dHi[(size_t)c];
+						float hv;
+						if(a >= 1e8f && b >= 1e8f) hv = hMin;
+						else if(a >= 1e8f) hv = hMax;
+						else if(b >= 1e8f) hv = hMin;
+						else hv = hMin + (hMax - hMin) * (a - 0.5f) / (a + b - 1.0f);
+						R[(size_t)c] = hv;
+					}
+					nComp++;
+				}
+			}
+			scene.ExtraRamp[g] = R.data();
+			scene.RampW = (uint32_t)w; scene.RampH = (uint32_t)hgt;
+			scene.ExtraZ[g] = 0.02f; // la carte donne la hauteur absolue
+			scene.ExtraThick[g] = 0.0f;
+			LogOnce(rt, 8, "topDown, niveaux : groupe(s) ramp=on dessine(s) en pente entre les niveaux (h0..h3 de <DioramaView>)");
+		}
 		gActive++;
+	}
+	if(td && rt.HasLayerH && rt.LevSd.size() == (size_t)sdW * sdH && scene.SpriteBlobXN > 0) {
+		// niveaux : chaque sprite debout est pose sur le sol sous ses pieds (pente d'un escalier, etage du haut ou du bas), au lieu de la
+		// hauteur fixe de sa couche : Link suit l'escalier, et un changement de priorite OAM en route ne le fait plus sauter
+		const int w = (int)sdW, hgt = (int)sdH;
+		auto groundAt = [&](int x, int y, float& out) -> bool {
+			if(x < 0 || y < 0 || x >= w || y >= hgt) return false;
+			const size_t k = (size_t)y * w + x;
+			for(int g = 0; g < nG; g++) {
+				if(dio.GroupRamp[g] && (rt.GrpSd[k] & (1u << g)) && rt.Ramp[g].size() == (size_t)w * hgt) { out = rt.Ramp[g][k]; return true; }
+			}
+			const uint8_t lv = rt.LevSd[k];
+			if(lv < 4) { if(!((scene.FlatMask >> lv) & 1u)) return false; out = rt.LayerH[lv]; return true; } // couche de sprites : pas un sol
+			if(lv >= 4 && lv < 4 + nG && !dio.GroupRamp[lv - 4]) { out = std::max(0.0f, -D.DioramaDepthGroups[(size_t)(lv - 4)].Z); return true; }
+			return false;
+		};
+		for(int bi = 0; bi < scene.SpriteBlobXN && bi < 64; bi++) {
+			const float* b = scene.SpriteBlobX[bi];
+			const int cx = (int)((b[0] + b[1]) * 0.5f), fy = (int)b[3];
+			// sol lu d'abord SOUS les dernieres lignes du sprite (le sol qu'il recouvre : etage, marche), puis sous la silhouette : au bord
+			// de l'etage du haut, les lignes juste sous Link sont deja la face du mur (pente basse) et le posaient trop bas
+			// Le sol le PLUS HAUT trouve sur les 4 dernieres lignes, au milieu de la largeur : stable pendant la marche (une jambe qui depasse
+			// sur le bord de l'etage, ou une ligne de tiles hors du groupe sous le pied, faisait alterner Link entre l'etage et le mur)
+			const int bx0 = (int)b[0], bx1 = (int)b[1], mw = std::max(0, (bx1 - bx0) / 5);
+			float hv = 0.0f; bool ok = false;
+			for(int yy = fy - 1; yy >= fy - 4 && yy >= (int)b[2]; yy--) {
+				for(int xx = bx0 + mw; xx < bx1 - mw; xx += 2) { float h1; if(groundAt(xx, yy, h1)) { hv = ok ? std::max(hv, h1) : h1; ok = true; } }
+			}
+			for(int dy = 0; dy < 4 && !ok; dy++) { // rien sous le sprite : sous la silhouette
+				for(int xx = bx0 + mw; xx < bx1 - mw; xx += 2) { float h1; if(groundAt(xx, fy + dy, h1)) { hv = ok ? std::max(hv, h1) : h1; ok = true; } }
+			}
+			if(!ok) { for(int dy = 0; dy < 4 && !ok; dy++) ok = groundAt(cx, fy + dy, hv); }
+			scene.SpriteBlobXH[bi] = ok ? hv : rt.LayerH[3];
+		}
+		scene.SpriteBlobXHOn = true;
+		if(dio.DebugLayers && (rt.Calls % 120) == 1) {
+			std::string m = "[HD-SNES-DIORAMA] debuglayers : " + std::to_string(scene.SpriteBlobXN) + " silhouette(s) debout :";
+			for(int bi = 0; bi < scene.SpriteBlobXN && bi < 8; bi++) {
+				const float* b = scene.SpriteBlobX[bi];
+				const int cx = (int)((b[0] + b[1]) * 0.5f), fy = (int)b[3];
+				const int fy1 = fy - 1; // derniere ligne du sprite : sol qu'il recouvre
+				const uint8_t lvb = (cx >= 0 && fy1 >= 0 && cx < w && fy1 < hgt) ? rt.LevSd[(size_t)fy1 * w + cx] : 255;
+				m += " [x " + std::to_string((int)b[0]) + "-" + std::to_string((int)b[1]) + ", y " + std::to_string((int)b[2]) + "-" + std::to_string((int)b[3]) +
+					", sol " + std::to_string((int)scene.SpriteBlobXH[bi]) + ", niveau sous le pied " + (lvb < 4 ? "L" + std::to_string(lvb) : (lvb < 12 ? "groupe " + std::to_string(lvb - 3) : std::string("?"))) + "]";
+			}
+			MessageManager::Log(m);
+		}
+		if(dio.DebugSprite && scene.SpriteBlobXN > 0) {
+			// debugpixel=sprite : a chaque image ou ca change, la plus grande silhouette (Link), son sol, et autour de ses pieds
+			// (5 colonnes x 5 lignes, pas de 4 px, de 8 lignes au-dessus du pied a 8 lignes en dessous) : sol / bande / pente
+			int best = 0; float bestA = -1.0f;
+			for(int bi = 0; bi < scene.SpriteBlobXN && bi < 64; bi++) {
+				const float* b = scene.SpriteBlobX[bi]; const float a = (b[1] - b[0]) * (b[3] - b[2]);
+				if(a > bestA) { bestA = a; best = bi; }
+			}
+			const float* b = scene.SpriteBlobX[best];
+			const int cx = (int)((b[0] + b[1]) * 0.5f), fy = (int)b[3];
+			std::string m = "[x " + std::to_string((int)b[0]) + "-" + std::to_string((int)b[1]) + ", y " + std::to_string((int)b[2]) + "-" + std::to_string(fy) +
+				", sol " + std::to_string((int)scene.SpriteBlobXH[best]) + "] lignes (pied -3..+4) x colonnes (-8..+8) = sol/bande/pente :";
+			static const int kRows[6] = { -3, -2, -1, 0, 1, 4 }; // dernieres lignes du sprite et premieres lignes dessous
+			for(int dy : kRows) {
+				m += " | y" + std::to_string(fy + dy) + ":";
+				for(int dx = -8; dx <= 8; dx += 4) {
+					const int x = cx + dx, y = fy + dy;
+					if(x < 0 || y < 0 || x >= w || y >= hgt) { m += " ."; continue; }
+					const size_t k = (size_t)y * w + x;
+					const uint8_t lv = rt.LevSd[k];
+					m += " " + (lv < 4 ? "L" + std::to_string(lv) : (lv < 12 ? "g" + std::to_string(lv - 3) : std::string("?"))) + "/" + std::to_string((int)rt.GrpSd[k]);
+					for(int g = 0; g < nG; g++) { if(dio.GroupRamp[g] && rt.Ramp[g].size() == (size_t)w * hgt && (rt.GrpSd[k] & (1u << g))) m += "/" + std::to_string((int)(rt.Ramp[g][k] + 0.5f)); }
+				}
+			}
+			if(m != rt.DbgSprKey) { rt.DbgSprKey = m; MessageManager::Log("[HD-SNES-DIORAMA] image " + std::to_string(rt.Calls) + " sprite " + m); }
+		}
 	}
 	if(gActive > 0) LogOnce(rt, 9, "groupes <DioramaDepth> : " + std::to_string(gActive) + " groupe(s) visible(s) sur " + std::to_string(nG));
 	{ // L0 d'une seule couleur (calcule pendant la construction) : pas d'envoi, couleur d'effacement
@@ -1351,6 +1841,126 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		}
 		scene.Lights.Active = any;
 		if(any) LogOnce(rt, 7, "lumieres de scene : " + std::to_string(n) + " ponctuelle(s) ou solaire(s), " + std::to_string(D.DioramaLightRules.size()) + " regle(s)");
+	}
+	// <setTexture> avec materiau (normal= / roughness= / ao=) : image de materiau de chaque couche, d'apres le releve PPU (couche de chaque
+	// BG, groupe de la tile), y compris sous ce qui est devant (camera tournee). Le GPU l'eclaire avec les <DioramaLight>.
+	bool matOn = false;
+	float matSpec = 0.0f;
+	const int nMat = 4 + nG;
+	for(uint32_t i = 0; i < f.SetTexN; i++) {
+		if(f.SetTex && f.SetTex[i] && f.SetTex[i]->HasMaterial()) { matOn = true; matSpec = std::max(matSpec, f.SetTex[i]->Specular); }
+	}
+	int matMin[12], matMax[12];
+	for(int t = 0; t < 12; t++) { matMin[t] = INT32_MAX; matMax[t] = -1; }
+	// sans lumiere de scene, le GPU n'en fait rien : pas de calcul. Materiau fixe (ni defilement, ni images, ni ondulation) et releve
+	// identique a l'image precedente (meme cases, memes positions monde) : images de l'image precedente reprises, sans envoi au GPU
+	bool matAnim = false;
+	for(uint32_t i = 0; i < f.SetTexN; i++) {
+		const SnesHdSetTextureInfo* tr = f.SetTex ? f.SetTex[i] : nullptr;
+		if(tr && tr->HasMaterial() && (tr->SpeedX != 0.0f || tr->SpeedY != 0.0f || tr->Frames > 1 || tr->WaveAmp != 0.0f || tr->WaveAmpY != 0.0f)) matAnim = true;
+	}
+	if(dio.DebugMaterial && (rt.Calls % 120) == 1) {
+		std::string m = "[HD-SNES-DIORAMA] debugmaterial : lumieres de scene " + std::string(scene.Lights.Active ? "actives" : "AUCUNE") + ", regles <setTexture> :";
+		for(uint32_t i = 0; i < f.SetTexN; i++) {
+			const SnesHdSetTextureInfo* tr = f.SetTex ? f.SetTex[i] : nullptr;
+			if(!tr) { m += " [case " + std::to_string(i + 1) + " inactive]"; continue; }
+			m += " [case " + std::to_string(i + 1) + " : normal " + (tr->NormalTex ? std::to_string(tr->NormalTex->Width) + "x" + std::to_string(tr->NormalTex->Height) : std::string("non")) +
+				", rugosite " + (tr->RoughTex ? std::string("carte") : (tr->HasRoughValue ? std::to_string(tr->Roughness) : std::string("non"))) + ", ao " + (tr->AoTex ? std::string("carte") : std::string("non")) + "]";
+		}
+		MessageManager::Log(m);
+	}
+	if(matOn && !scene.Lights.Active) { matOn = false; LogOnce(rt, 25, "<setTexture> : materiaux (normal= / roughness= / ao=) ignores : aucune <DioramaLight> active (ambient, sun ou point sans tile=)."); }
+	uint64_t matKey = 1469598103934665603ull;
+	if(matOn && f.Rec) {
+		for(uint32_t cy = 0; cy < sdH; cy++) {
+			const int snesY = (int)cy - f.DstY + f.SrcY;
+			if(snesY < 0 || snesY >= 239) continue;
+			const SnesHdDioPixel* rec = f.Rec + (size_t)snesY * SnesHdDioSources * 256;
+			for(int sb = 0; sb < 4; sb++) {
+				for(uint32_t cx = 0; cx < sdW; cx++) {
+					const int sx = (int)cx - f.DstX + f.SrcX;
+					if(sx < 0 || sx >= 256) continue;
+					const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
+					if(!(r.Flags & 1) || !r.TexSlot) continue;
+					matKey = (matKey ^ ((uint64_t)r.TexSlot | ((uint64_t)r.WX << 8) | ((uint64_t)r.WY << 24) | ((uint64_t)(r.Flags & 9) << 40) | ((uint64_t)cx << 44) | ((uint64_t)cy << 54) | ((uint64_t)sb << 62))) * 1099511628211ull;
+				}
+			}
+		}
+		for(int b = 0; b < 4; b++) for(int p2 = 0; p2 < 2; p2++) matKey = (matKey ^ (uint64_t)(bgLayer[b][p2] + 16)) * 1099511628211ull;
+		matKey ^= ((uint64_t)W << 32) ^ (uint64_t)H ^ ((uint64_t)nG << 20);
+	}
+	const bool matReuse = matOn && !matAnim && matKey == rt.MatKey && rt.MatVer > 0;
+	if(matOn && f.Rec && !matReuse) {
+		rt.MatKey = matKey; rt.MatVer++;
+		for(int t = 0; t < nMat; t++) { // lignes de l'image precedente : videes
+			if(rt.Mat[t].size() != (size_t)W * H) { rt.Mat[t].assign((size_t)W * H, 0u); rt.MatY0[t] = rt.MatY1[t] = -1; }
+			else if(rt.MatY0[t] >= 0) memset(rt.Mat[t].data() + (size_t)rt.MatY0[t] * W, 0, (size_t)(rt.MatY1[t] - rt.MatY0[t] + 1) * W * sizeof(uint32_t));
+		}
+		const int nMb = (f.Pool && sdH >= 32) ? 8 : 1;
+		std::vector<std::array<int, 24>> mmB((size_t)nMb);
+		auto matBand = [&](int band) {
+			std::array<int, 24>& mm = mmB[(size_t)band];
+			for(int t = 0; t < 12; t++) { mm[t * 2] = INT32_MAX; mm[t * 2 + 1] = -1; }
+			const uint32_t r0 = (uint32_t)band * sdH / (uint32_t)nMb, r1 = (uint32_t)(band + 1) * sdH / (uint32_t)nMb;
+			for(uint32_t cy = r0; cy < r1; cy++) {
+				const int snesY = (int)cy - f.DstY + f.SrcY;
+				if(snesY < 0 || snesY >= 239) continue;
+				const SnesHdDioPixel* rec = f.Rec + (size_t)snesY * SnesHdDioSources * 256;
+				for(uint32_t cx = 0; cx < sdW; cx++) {
+					const int sx = (int)cx - f.DstX + f.SrcX;
+					if(sx < 0 || sx >= 256) continue;
+					int bestS[12], bestZ[12];
+					for(int t = 0; t < nMat; t++) { bestS[t] = -1; bestZ[t] = -1; }
+					bool any = false;
+					for(int sb = 0; sb < 4; sb++) {
+						const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
+						if(!(r.Flags & 1) || !r.TexSlot || r.TexSlot > f.SetTexN || !f.SetTex[r.TexSlot - 1] || !f.SetTex[r.TexSlot - 1]->HasMaterial()) continue;
+						const int hib = (r.Flags & 8) ? 1 : 0;
+						const int lay = bgLayer[sb][hib];
+						if(lay == SnesHdDioOff || lay == SnesHdDioFixed || lay < 0 || lay > 3) continue;
+						const int g = nG > 0 ? groupOf(r) : 0;
+						const int t = g > 0 ? 4 + g - 1 : lay;
+						const int z = 20 + r.Prio * 4 + hib * 2;
+						if(z > bestZ[t]) { bestZ[t] = z; bestS[t] = sb; any = true; }
+					}
+					if(!any) continue;
+					for(int t = 0; t < nMat; t++) {
+						if(bestS[t] < 0) continue;
+						const SnesHdDioPixel& r = rec[(size_t)bestS[t] * 256 + sx];
+						const SnesHdSetTextureInfo& tr = *f.SetTex[r.TexSlot - 1];
+						for(uint32_t v = 0; v < S; v++) {
+							uint32_t* row = rt.Mat[t].data() + (size_t)(cy * S + v) * W + (size_t)cx * S;
+							for(uint32_t u = 0; u < S; u++) row[u] = SnesHdSetTexMaterial(tr, r.WX, r.WY, u, v, S, f.FrameNumber);
+						}
+						mm[t * 2] = std::min(mm[t * 2], (int)(cy * S)); mm[t * 2 + 1] = std::max(mm[t * 2 + 1], (int)(cy * S + S - 1));
+					}
+				}
+			}
+		};
+		if(nMb > 1) f.Pool->Run(nMb, [&](int t) { matBand(t); });
+		else matBand(0);
+		for(int t = 0; t < nMat; t++) {
+			for(int b = 0; b < nMb; b++) { matMin[t] = std::min(matMin[t], mmB[(size_t)b][t * 2]); matMax[t] = std::max(matMax[t], mmB[(size_t)b][t * 2 + 1]); }
+			rt.MatY0[t] = matMax[t] >= 0 ? matMin[t] : -1; rt.MatY1[t] = matMax[t] >= 0 ? std::min(matMax[t], (int)H - 1) : -1;
+		}
+		LogOnce(rt, 24, "<setTexture> : materiaux (normal= / roughness= / ao=) envoyes au GPU ; il faut une <DioramaLight> active pour les voir.");
+	}
+	if(matOn) { // <setTexture> : materiaux par pixel (eclaires seulement avec des lumieres de scene)
+		for(int t = 0; t < nMat && t < 4 + HdDioMaxGroups; t++) {
+			if(rt.MatY0[t] < 0 || rt.Mat[t].size() != (size_t)W * H) continue;
+			scene.Mats.Img[t] = rt.Mat[t].data();
+			scene.Mats.Y0[t] = (uint32_t)rt.MatY0[t]; scene.Mats.Rows[t] = (uint32_t)(rt.MatY1[t] - rt.MatY0[t] + 1);
+			scene.Mats.Active = true;
+		}
+		scene.Mats.Specular = matSpec;
+		scene.Mats.Version = rt.MatVer;
+		scene.Mats.Debug = dio.DebugMaterial;
+		if(dio.DebugMaterial && (rt.Calls % 120) == 1) {
+			std::string m = "[HD-SNES-DIORAMA] debugmaterial : images envoyees :";
+			for(int t = 0; t < nMat && t < 4 + HdDioMaxGroups; t++) { if(scene.Mats.Img[t]) m += " " + (t < 4 ? "L" + std::to_string(t) : "groupe " + std::to_string(t - 3)) + " lignes HD " + std::to_string(scene.Mats.Y0[t]) + "+" + std::to_string(scene.Mats.Rows[t]); }
+			if(!scene.Mats.Active) m += " aucune";
+			MessageManager::Log(m);
+		}
 	}
 
 	// G6c (etape 2c) : ombres des silhouettes : bande de lignes du masque, style de la plus petite regle utilisee (copie de GbHdDiorama.cpp)

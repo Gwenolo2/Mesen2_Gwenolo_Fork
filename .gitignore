@@ -222,3 +222,6 @@ mesen_hd_libretro.so
 mesen_hd_libretro.dll
 mesen_hd_libretro.dylib
 Libretro/obj/
+
+# CodeGraph (index local généré par codegraph init)
+.codegraph/

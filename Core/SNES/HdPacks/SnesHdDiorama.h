@@ -75,7 +75,8 @@ struct SnesHdDiorama
 	struct SpriteTileRule { uint64_t Hash = 0; bool AnyPalette = true; uint32_t Palette = 0; int Layer = 3; std::vector<SnesHdPackCondition*> Conditions; };
 	std::vector<SpriteTileRule> SpriteTileRules;
 	std::vector<std::vector<int>> SprSlots; // par tile concernee : indices des regles (ordre du fichier), resolu en fin de chargement
-	bool GroupStand[8] = {}; // <DioramaDepth>...,stand=on : en topDown, les silhouettes du groupe sont debout a leurs pieds (comme les sprites)
+	bool GroupStand[8] = {};
+	bool GroupRamp[8] = {};  // <DioramaDepth>...,ramp=on : en topDown, chaque pixel du groupe prend une hauteur qui relie les niveaux voisins (murs, escaliers) // <DioramaDepth>...,stand=on : en topDown, les silhouettes du groupe sont debout a leurs pieds (comme les sprites)
 	// <DioramaLight>tile=HASH[,palette=N|*],... : lumiere attachee a une tile de sprite (hash SNES) ; Rule = indice dans Data.DioramaLightRules
 	// HMir / VMir : [hmirror] / [!hmirror] (et vmirror) de la ligne, evalues tile par tile : 1 = tile retournee, 0 = non retournee, -1 = les deux
 	struct LightTileKey { int Rule = 0; uint64_t Hash = 0; bool AnyPalette = true; uint32_t Palette = 0; int8_t HMir = -1, VMir = -1; };
@@ -84,6 +85,10 @@ struct SnesHdDiorama
 	struct ObjTileKey { std::vector<uint64_t> Hashes; bool AnyPalette = true; uint32_t Palette = 0; int8_t HMir = -1, VMir = -1; };
 	std::vector<ObjTileKey> T2oKeys, S2oKeys;
 	std::vector<LightTileKey> LightTiles;
+	std::vector<std::pair<int, int>> DebugPx; // <Diorama>...,debugpixel=X:Y|X:Y : sources relevees a ces pixels SNES (journal, avec debuglayers=on)
+	bool DebugMaterial = false; // <Diorama>...,debugmaterial=on : materiaux <setTexture> affiches en couleur (normale) + journal
+	bool DebugSprite = false; // <Diorama>...,debugpixel=sprite : sol et pente autour des pieds de la 1re silhouette, a chaque image
+	bool DebugLayers = false; // <Diorama>...,debuglayers=on : couches teintees (L0 rouge, L1 vert, L2 bleu, L3 jaune, groupes magenta, fixe cyan) + journal
 	bool Async = false;   // <Diorama>...,async=on : relecture GPU decalee d'une image (gain de temps, une image de retard)
 	int RefBg = 0;        // <Diorama>...,ref=bgN : BG de reference du repere du monde (0..3 = BG1..BG4)
 	HdWatchExpr RefX, RefY; // <Diorama>...,refx=$expr,refy=$expr : repere depuis la RAM (remplace ref=bgN sur cet axe)

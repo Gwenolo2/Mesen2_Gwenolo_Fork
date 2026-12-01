@@ -322,6 +322,10 @@ struct SnesHdPixelData
 	// LA RÈGLE DE DÉBORDEMENT ---
 	bool M7LargeMap = false;   // Vrai si le jeu interdit la répétition (Screen Over)
 
+	// <setTexture> : case de regles de la tile (0 = aucune) et position du pixel dans le monde du BG (pixels SNES : ecran + defilement)
+	uint8_t TexSlot = 0;
+	uint16_t WorldX = 0, WorldY = 0;
+
 };
 
 // Diorama SNES (doc 59) : pixel releve par la PPU pour CHAQUE source (BG1..BG4, sprites), avant le test de priorite.
@@ -338,6 +342,8 @@ struct SnesHdDioPixel
 	uint8_t OamPrio = 0; // sprites : priorite OAM brute (0..3)
 	uint8_t Pal = 0;     // palette de la tile (BG 0..7, sprites 8..15, comme la colonne palette de <tile>)
 	uint64_t Hash = 0;   // BG et sprites : hash memoire de la tile, meme sans <tile> dans le pack (Tile2Obj) ; 0 = inconnu
+	uint8_t TexSlot = 0;         // <setTexture> : case de la tile (BG), 0 = aucune
+	uint16_t WX = 0, WY = 0;     // <setTexture> : position du pixel dans le monde du BG (pixels SNES)
 };
 constexpr uint32_t SnesHdDioSources = 5; // BG1..BG4, sprites
 // =========================================================
@@ -817,6 +823,159 @@ inline uint32_t SnesHdApplyTexture2D(const std::vector<SnesHdTextureInfo>& rules
 		return r.Texture->PixelData[(size_t)(tv * tw + tu)];
 	}
 	return raw;
+}
+
+// <setTexture> (SNES) : les tiles listees (hash, palette) prennent la couleur d'une texture calee sur le monde (continue d'une tile
+// a l'autre, defile avec le BG), au lieu de leur dessin SD ou HD. Animation : defilement, images empilees, ondulation (eau, lave).
+struct SnesHdSetTextureInfo
+{
+	std::vector<SnesHdPackCondition*> Conditions;
+	SnesHdPackBitmapInfo* Texture = nullptr;
+	std::string Path;
+	float TexelPerPxX = 1.0f, TexelPerPxY = 1.0f; // texels par pixel HD = 100 / scalex
+	float OffX = 0.0f, OffY = 0.0f;               // decalage (pixels de texture)
+	float SpeedX = 0.0f, SpeedY = 0.0f;           // defilement (pixels de texture par image)
+	int Frames = 1;                               // images empilees verticalement dans le PNG
+	int FrameDelay = 8;                           // images (1/60 s) par image d'animation
+	float WaveAmp = 0.0f, WaveLen = 64.0f, WaveSpeed = 0.0f; // ondulation : amplitude (texels), longueur d'onde (texels), vitesse (texels / image)
+	float WaveAmpY = 0.0f;                        // ondulation verticale (texels)
+	float Alpha = 1.0f;                           // opacite (melange avec la couleur d'origine)
+	int TileCount = 0;
+	// materiau (diorama, eclaire par les <DioramaLight>) : cartes alignees sur la texture de couleur (meme cadrage, toute taille)
+	SnesHdPackBitmapInfo* NormalTex = nullptr;    // normal= : carte de normales (RGB, convention OpenGL : vert vers le haut)
+	SnesHdPackBitmapInfo* RoughTex = nullptr;     // roughness= : rugosite (niveaux de gris, blanc = mat)
+	SnesHdPackBitmapInfo* AoTex = nullptr;        // ao= : occlusion ambiante (niveaux de gris, noir = creux)
+	float NStrength = 1.0f;                       // nstrength= : force du relief
+	float AoStrength = 1.0f;                      // aostrength= : force de l'occlusion
+	float Specular = 0.5f;                        // specular= : force du reflet
+	float Roughness = 0.6f;                       // roughness= nombre : rugosite uniforme (sans carte)
+	bool HasRoughValue = false;
+	bool NormalFlipY = false;                     // normaly=dx : vert vers le bas (convention DirectX)
+	bool HasMaterial() const { return NormalTex || RoughTex || AoTex || HasRoughValue; }
+
+	bool MatchesCondition()
+	{
+		for(SnesHdPackCondition* cond : Conditions) {
+			if(!cond->CheckCondition(0, 0, nullptr)) return false;
+		}
+		return true;
+	}
+};
+
+// <setTexture> : couleur de la texture au pixel HD (sx, sy) du pixel SNES (wx, wy) du monde : calage monde, defilement, images, ondulation
+// (filtre 2D et remplissage du diorama ; la regle doit avoir une texture initialisee)
+// position dans la texture : fu, fv = fraction (0..1) dans une image de l'animation, frame = image
+inline void SnesHdSetTexUV(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sx, uint32_t sy, uint32_t scale, uint32_t frameNo, float& fu, float& fv, int& frame)
+{
+	const SnesHdPackBitmapInfo& b = *r.Texture;
+	const float tw = (float)b.Width, fh = (float)(b.Height / (uint32_t)r.Frames);
+	const float t = (float)frameNo;
+	const float hx = (float)(wx * scale + sx), hy = (float)(wy * scale + sy);
+	float u = hx * r.TexelPerPxX + r.OffX + r.SpeedX * t;
+	float v = hy * r.TexelPerPxY + r.OffY + r.SpeedY * t;
+	if(r.WaveAmp != 0.0f) u += r.WaveAmp * std::sin(6.2831853f * (v + r.WaveSpeed * t) / r.WaveLen);
+	if(r.WaveAmpY != 0.0f) v += r.WaveAmpY * std::sin(6.2831853f * (u + r.WaveSpeed * t) / r.WaveLen);
+	fu = u / tw; fu -= std::floor(fu);
+	fv = v / fh; fv -= std::floor(fv);
+	frame = r.Frames > 1 ? (int)(((int64_t)frameNo / r.FrameDelay) % r.Frames) : 0;
+}
+
+// texel d'une carte (couleur ou materiau) a la fraction (fu, fv) ; une carte aussi haute que la texture de couleur suit ses images
+inline uint32_t SnesHdSetTexFetch(const SnesHdPackBitmapInfo& b, int frames, float fu, float fv, int frame)
+{
+	const uint32_t fcount = (frames > 1 && b.Height % (uint32_t)frames == 0 && b.Height / (uint32_t)frames >= 1) ? (uint32_t)frames : 1u;
+	const uint32_t fh = b.Height / fcount;
+	uint32_t tu = std::min(b.Width - 1, (uint32_t)(fu * (float)b.Width));
+	uint32_t tv = std::min(fh - 1, (uint32_t)(fv * (float)fh));
+	const uint32_t fr = fcount > 1 ? (uint32_t)frame % fcount : 0u;
+	return b.PixelData[(size_t)(fr * fh + tv) * b.Width + tu];
+}
+
+inline uint32_t SnesHdSetTexSample(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sx, uint32_t sy, uint32_t scale, uint32_t frameNo)
+{
+	float fu, fv; int frame;
+	SnesHdSetTexUV(r, wx, wy, sx, sy, scale, frameNo, fu, fv, frame);
+	return SnesHdSetTexFetch(*r.Texture, r.Frames, fu, fv, frame);
+}
+
+// couleurs des scale x scale pixels HD d'un pixel SNES du monde (filtre 2D) : sans ondulation, pas constant d'un pixel HD au suivant
+// (une seule position calculee, puis des additions) ; avec ondulation, pixel par pixel
+inline void SnesHdSetTexBlock(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t scale, uint32_t frameNo, uint32_t* outCols)
+{
+	if(r.WaveAmp != 0.0f || r.WaveAmpY != 0.0f) {
+		for(uint32_t sy = 0; sy < scale; sy++) for(uint32_t sx = 0; sx < scale; sx++) outCols[sy * scale + sx] = SnesHdSetTexSample(r, wx, wy, sx, sy, scale, frameNo);
+		return;
+	}
+	const SnesHdPackBitmapInfo& b = *r.Texture;
+	const uint32_t tw = b.Width, fh = b.Height / (uint32_t)r.Frames;
+	const float t = (float)frameNo;
+	const float u0 = (float)(wx * scale) * r.TexelPerPxX + r.OffX + r.SpeedX * t;
+	const float v0 = (float)(wy * scale) * r.TexelPerPxY + r.OffY + r.SpeedY * t;
+	const float twf = (float)tw, fhf = (float)fh;
+	const float ub = u0 - std::floor(u0 / twf) * twf, vb = v0 - std::floor(v0 / fhf) * fhf; // 0 .. taille
+	const uint32_t frame = r.Frames > 1 ? (uint32_t)(((int64_t)frameNo / r.FrameDelay) % r.Frames) : 0u;
+	const uint32_t* base = b.PixelData.data() + (size_t)frame * fh * tw;
+	for(uint32_t sy = 0; sy < scale; sy++) {
+		uint32_t tv = (uint32_t)(vb + (float)sy * r.TexelPerPxY);
+		while(tv >= fh) tv -= fh;
+		const uint32_t* row = base + (size_t)tv * tw;
+		for(uint32_t sx = 0; sx < scale; sx++) {
+			uint32_t tu = (uint32_t)(ub + (float)sx * r.TexelPerPxX);
+			while(tu >= tw) tu -= tw;
+			outCols[sy * scale + sx] = row[tu];
+		}
+	}
+}
+
+// une ligne (sy) des scale pixels HD d'un pixel SNES du monde (remplissage du diorama, parcouru ligne HD par ligne HD)
+inline void SnesHdSetTexRow(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sy, uint32_t scale, uint32_t frameNo, uint32_t* outCols)
+{
+	if(r.WaveAmp != 0.0f || r.WaveAmpY != 0.0f) {
+		for(uint32_t sx = 0; sx < scale; sx++) outCols[sx] = SnesHdSetTexSample(r, wx, wy, sx, sy, scale, frameNo);
+		return;
+	}
+	const SnesHdPackBitmapInfo& b = *r.Texture;
+	const uint32_t tw = b.Width, fh = b.Height / (uint32_t)r.Frames;
+	const float t = (float)frameNo;
+	const float u0 = (float)(wx * scale) * r.TexelPerPxX + r.OffX + r.SpeedX * t;
+	const float v0 = (float)(wy * scale + sy) * r.TexelPerPxY + r.OffY + r.SpeedY * t;
+	const float twf = (float)tw, fhf = (float)fh;
+	const float ub = u0 - std::floor(u0 / twf) * twf;
+	uint32_t tv = (uint32_t)(v0 - std::floor(v0 / fhf) * fhf);
+	if(tv >= fh) tv = fh - 1;
+	const uint32_t frame = r.Frames > 1 ? (uint32_t)(((int64_t)frameNo / r.FrameDelay) % r.Frames) : 0u;
+	const uint32_t* row = b.PixelData.data() + ((size_t)frame * fh + tv) * tw;
+	for(uint32_t sx = 0; sx < scale; sx++) {
+		uint32_t tu = (uint32_t)(ub + (float)sx * r.TexelPerPxX);
+		while(tu >= tw) tu -= tw;
+		outCols[sx] = row[tu];
+	}
+}
+
+// materiau du pixel, pour le GPU du diorama (texture RGBA) : R, G = normale x, y (0..255, 128 = plat ; force deja appliquee),
+// B = occlusion (255 = aucune ; force deja appliquee), A = brillance 1..255 (255 = lisse, 1 = mat) ; 0 = pas de materiau
+inline uint32_t SnesHdSetTexMaterial(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sx, uint32_t sy, uint32_t scale, uint32_t frameNo)
+{
+	float fu, fv; int frame;
+	SnesHdSetTexUV(r, wx, wy, sx, sy, scale, frameNo, fu, fv, frame);
+	float nx = 0.0f, ny = 0.0f;
+	if(r.NormalTex && !r.NormalTex->PixelData.empty()) {
+		const uint32_t n = SnesHdSetTexFetch(*r.NormalTex, r.Frames, fu, fv, frame);
+		nx = (float)((n >> 16) & 0xFF) / 127.5f - 1.0f;
+		ny = (float)((n >> 8) & 0xFF) / 127.5f - 1.0f;
+		if(r.NormalFlipY) ny = -ny;
+		nx = std::clamp(nx * r.NStrength, -1.0f, 1.0f); ny = std::clamp(ny * r.NStrength, -1.0f, 1.0f);
+	}
+	float rough = r.Roughness;
+	if(r.RoughTex && !r.RoughTex->PixelData.empty()) rough = (float)((SnesHdSetTexFetch(*r.RoughTex, r.Frames, fu, fv, frame) >> 16) & 0xFF) / 255.0f;
+	float ao = 1.0f;
+	if(r.AoTex && !r.AoTex->PixelData.empty()) ao = (float)((SnesHdSetTexFetch(*r.AoTex, r.Frames, fu, fv, frame) >> 16) & 0xFF) / 255.0f;
+	ao = 1.0f + (ao - 1.0f) * std::clamp(r.AoStrength, 0.0f, 1.0f);
+	const uint32_t R = (uint32_t)std::clamp((nx + 1.0f) * 127.5f + 0.5f, 0.0f, 255.0f);
+	const uint32_t G = (uint32_t)std::clamp((ny + 1.0f) * 127.5f + 0.5f, 0.0f, 255.0f);
+	const uint32_t B = (uint32_t)std::clamp(ao * 255.0f + 0.5f, 0.0f, 255.0f);
+	const uint32_t A = 1u + (uint32_t)std::clamp((1.0f - rough) * 254.0f + 0.5f, 0.0f, 254.0f);
+	return (A << 24) | (R << 16) | (G << 8) | B;
 }
 
 struct SnesHdLiquidInfo
@@ -1383,6 +1542,7 @@ struct SnesHdM7ModelInfo
 	// <m7model>sprite= / spriteimage= : modele pose a la place des sprites reconnus (karts) ; un modele par groupe de sprites qui se touchent
 	bool OnSprite = false;
 	std::vector<uint64_t> SprHashes;  // sprite=H1|H2|.. : hash des <tile> du sprite
+	std::vector<uint32_t> SprPalettes; // spritepalette=N|M : seulement les <tile> HD de ces palettes (8..15 ; <fallback> compris) ; vide = toutes
 	std::string SprImage;             // spriteimage=NOM.png : <tile> HD du sprite tirees de ce PNG (fin du chemin, minuscules)
 	int HeadingMode = 0;              // heading= : 0 motion (sens du deplacement), 1 camera, 2 expression RAM (cap boussole, 0 = nord), 3 none (rotation= seule)
 	bool SprStatic = false;
@@ -2049,6 +2209,27 @@ public:
 	std::vector<SnesHdTextureInfo> Textures2D[256]; // <2DTexture> par zindex
 	std::vector<SnesHdReflectInfo> Reflects;        // <2DReflect> (un seul par pack)
 	std::vector<std::unique_ptr<SnesHdPerspectiveInfo>> Perspectives; // <2DPerspective> (SNES)
+
+	// <setTexture> : regles, cases (hash + palette -> regles, dans l'ordre du pack ; la premiere vraie gagne) et index par hash
+	std::vector<std::unique_ptr<SnesHdSetTextureInfo>> SetTextures;
+	// cartes de materiau de <setTexture>, deja decodees au chargement : hors de ImageFileData (LoadAsync y appelle Init(), qui remettrait
+	// leur taille a 0 faute de fichier brut)
+	std::vector<std::unique_ptr<SnesHdPackBitmapInfo>> SetTextureMaps;
+	std::unordered_map<std::string, SnesHdPackBitmapInfo*> SetTextureMapByPath;
+	std::vector<std::vector<int>> SetTextureSlots;                                       // case - 1 -> regles
+	std::unordered_map<uint64_t, std::vector<std::pair<uint8_t, uint8_t>>> SetTextureByHash; // hash -> (palette ou 255 = toutes, case)
+	uint8_t FindSetTextureSlot(uint64_t hash, uint32_t palette) const
+	{
+		if(SetTextureByHash.empty()) return 0;
+		auto it = SetTextureByHash.find(hash);
+		if(it == SetTextureByHash.end()) return 0;
+		uint8_t any = 0;
+		for(const auto& e : it->second) {
+			if(e.first == (uint8_t)palette) return e.second;
+			if(e.first == 255 && !any) any = e.second;
+		}
+		return any;
+	}
 
 	// Effets <3DParticles> (particules dans le monde Mode 7)
 	std::vector<std::unique_ptr<SnesHdParticles3DInfo>> Particles3D;
