@@ -2488,6 +2488,7 @@ void SnesHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 					if(on) { // cartes du materiau : une carte vide (PNG illisible) est retiree
 						SnesHdPackBitmapInfo** maps[3] = { &r.NormalTex, &r.RoughTex, &r.AoTex };
 						for(SnesHdPackBitmapInfo** m : maps) { if(*m) { if((*m)->Width == 0 || (*m)->Height == 0 || (*m)->PixelData.size() < (size_t)(*m)->Width * (*m)->Height) *m = nullptr; } } // decodees au chargement
+						if(!r.LutOk) r.BuildLuts(); // tables de conversion du materiau (une fois)
 					}
 					ruleOn[(size_t)ri] = (on && r.MatchesCondition()) ? 1 : 0;
 				}

@@ -852,6 +852,24 @@ struct SnesHdSetTextureInfo
 	bool HasRoughValue = false;
 	bool NormalFlipY = false;                     // normaly=dx : vert vers le bas (convention DirectX)
 	bool HasMaterial() const { return NormalTex || RoughTex || AoTex || HasRoughValue; }
+	// tables de conversion (octet de la carte -> octet du materiau envoye au GPU : force du relief, sens du vert, force de l'AO, brillance)
+	uint8_t LutNx[256] = {}, LutNy[256] = {}, LutAo[256] = {}, LutGloss[256] = {};
+	uint8_t GlossConst = 0;
+	bool LutOk = false;
+	void BuildLuts()
+	{
+		for(int b = 0; b < 256; b++) {
+			const float n = (float)b / 127.5f - 1.0f;
+			const float nx = std::clamp(n * NStrength, -1.0f, 1.0f), ny = std::clamp((NormalFlipY ? -n : n) * NStrength, -1.0f, 1.0f);
+			LutNx[b] = (uint8_t)std::clamp((nx + 1.0f) * 127.5f + 0.5f, 0.0f, 255.0f);
+			LutNy[b] = (uint8_t)std::clamp((ny + 1.0f) * 127.5f + 0.5f, 0.0f, 255.0f);
+			const float ao = 1.0f + ((float)b / 255.0f - 1.0f) * std::clamp(AoStrength, 0.0f, 1.0f);
+			LutAo[b] = (uint8_t)std::clamp(ao * 255.0f + 0.5f, 0.0f, 255.0f);
+			LutGloss[b] = (uint8_t)(1u + (uint32_t)std::clamp((1.0f - (float)b / 255.0f) * 254.0f + 0.5f, 0.0f, 254.0f));
+		}
+		GlossConst = (uint8_t)(1u + (uint32_t)std::clamp((1.0f - Roughness) * 254.0f + 0.5f, 0.0f, 254.0f));
+		LutOk = true;
+	}
 
 	bool MatchesCondition()
 	{
@@ -949,6 +967,51 @@ inline void SnesHdSetTexRow(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t
 		uint32_t tu = (uint32_t)(ub + (float)sx * r.TexelPerPxX);
 		while(tu >= tw) tu -= tw;
 		outCols[sx] = row[tu];
+	}
+}
+
+// materiaux des scale x scale pixels HD d'un pixel SNES du monde (diorama) : sans ondulation, positions par pas constant et tables de
+// conversion (BuildLuts fait) ; sinon pixel par pixel. Meme format que SnesHdSetTexMaterial.
+inline uint32_t SnesHdSetTexMaterial(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t sx, uint32_t sy, uint32_t scale, uint32_t frameNo);
+inline void SnesHdSetTexMaterialBlock(const SnesHdSetTextureInfo& r, uint32_t wx, uint32_t wy, uint32_t scale, uint32_t frameNo, uint32_t* out)
+{
+	if(r.WaveAmp != 0.0f || r.WaveAmpY != 0.0f || !r.LutOk || scale > 16) {
+		for(uint32_t sy = 0; sy < scale; sy++) for(uint32_t sx = 0; sx < scale; sx++) out[sy * scale + sx] = SnesHdSetTexMaterial(r, wx, wy, sx, sy, scale, frameNo);
+		return;
+	}
+	const SnesHdPackBitmapInfo& b = *r.Texture;
+	const float tw = (float)b.Width, fh = (float)(b.Height / (uint32_t)r.Frames);
+	const float t = (float)frameNo;
+	const float u0 = (float)(wx * scale) * r.TexelPerPxX + r.OffX + r.SpeedX * t;
+	const float v0 = (float)(wy * scale) * r.TexelPerPxY + r.OffY + r.SpeedY * t;
+	const int frame = r.Frames > 1 ? (int)(((int64_t)frameNo / r.FrameDelay) % r.Frames) : 0;
+	float fu[16], fv[16];
+	for(uint32_t i = 0; i < scale; i++) {
+		float a = (u0 + (float)i * r.TexelPerPxX) / tw; fu[i] = a - std::floor(a);
+		float c = (v0 + (float)i * r.TexelPerPxY) / fh; fv[i] = c - std::floor(c);
+	}
+	struct Map { const uint32_t* Px = nullptr; uint32_t W = 0, Fh = 0; size_t Off = 0; };
+	auto prep = [&](const SnesHdPackBitmapInfo* m) {
+		Map mp;
+		if(!m || m->PixelData.empty()) return mp;
+		const uint32_t fc = (r.Frames > 1 && m->Height % (uint32_t)r.Frames == 0) ? (uint32_t)r.Frames : 1u;
+		mp.Px = m->PixelData.data(); mp.W = m->Width; mp.Fh = m->Height / fc;
+		mp.Off = (size_t)(fc > 1 ? (uint32_t)frame % fc : 0u) * mp.Fh * mp.W;
+		return mp;
+	};
+	const Map mn = prep(r.NormalTex), mr = prep(r.RoughTex), ma = prep(r.AoTex);
+	auto idx = [](const Map& m, float a, float c) -> size_t {
+		const uint32_t x = std::min(m.W - 1, (uint32_t)(a * (float)m.W)), y = std::min(m.Fh - 1, (uint32_t)(c * (float)m.Fh));
+		return m.Off + (size_t)y * m.W + x;
+	};
+	for(uint32_t sy = 0; sy < scale; sy++) {
+		for(uint32_t sx = 0; sx < scale; sx++) {
+			uint32_t R = 128, G = 128, B = 255, A = r.GlossConst;
+			if(mn.Px) { const uint32_t n = mn.Px[idx(mn, fu[sx], fv[sy])]; R = r.LutNx[(n >> 16) & 0xFF]; G = r.LutNy[(n >> 8) & 0xFF]; }
+			if(mr.Px) A = r.LutGloss[(mr.Px[idx(mr, fu[sx], fv[sy])] >> 16) & 0xFF];
+			if(ma.Px) B = r.LutAo[(ma.Px[idx(ma, fu[sx], fv[sy])] >> 16) & 0xFF];
+			out[sy * scale + sx] = (A << 24) | (R << 16) | (G << 8) | B;
+		}
 	}
 }
 

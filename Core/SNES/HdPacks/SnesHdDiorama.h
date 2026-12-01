@@ -86,6 +86,7 @@ struct SnesHdDiorama
 	std::vector<ObjTileKey> T2oKeys, S2oKeys;
 	std::vector<LightTileKey> LightTiles;
 	std::vector<std::pair<int, int>> DebugPx; // <Diorama>...,debugpixel=X:Y|X:Y : sources relevees a ces pixels SNES (journal, avec debuglayers=on)
+	bool RowCache = true;       // <Diorama>...,rowcache=off : couches reconstruites entierement a chaque image (comparaison)
 	bool DebugMaterial = false; // <Diorama>...,debugmaterial=on : materiaux <setTexture> affiches en couleur (normale) + journal
 	bool DebugSprite = false; // <Diorama>...,debugpixel=sprite : sol et pente autour des pieds de la 1re silhouette, a chaque image
 	bool DebugLayers = false; // <Diorama>...,debuglayers=on : couches teintees (L0 rouge, L1 vert, L2 bleu, L3 jaune, groupes magenta, fixe cyan) + journal

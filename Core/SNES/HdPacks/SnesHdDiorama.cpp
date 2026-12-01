@@ -36,7 +36,8 @@ struct SnesHdDioRuntime
 	std::vector<uint32_t> Fix;
 	// <setTexture> : materiaux par pixel HD de chaque couche (L0..L3, groupes) et lignes ecrites a l'image precedente (a vider)
 	std::vector<uint32_t> Mat[12];
-	uint64_t MatKey = 0; uint32_t MatVer = 0; // releve de l'image des materiaux deja calculee, version (le GPU ne renvoie que si elle change)
+	uint64_t MatKey = 0, MatGlob = 0; uint32_t MatVer = 0; // etat global des materiaux, version (le GPU ne renvoie que si elle change)
+	uint64_t MatRowKey[240] = {}; bool MatRowOk[240] = {}; uint16_t MatRowMask[240] = {}; // materiaux par ligne SNES (empreinte, couches presentes)
 	int MatY0[12] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, MatY1[12] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 	std::vector<uint32_t> G[8]; // groupes <DioramaDepth>{ } (etape 2b)
 	std::vector<uint32_t> Sh;   // G6c : masque des silhouettes qui projettent une ombre (etape 2c)
@@ -115,6 +116,15 @@ struct SnesHdDioRuntime
 	std::unordered_map<const void*, BgRing> Rings;
 	// envoi partiel (perf) : empreinte de chaque ligne SNES de L0..L3 a l'image precedente, lignes a renvoyer
 	uint32_t RowHash[4][240] = {}, RowHashNew[4][240] = {};
+	// couches incrementales : empreinte de chaque ligne SNES (releve PPU, image 2D et captures du filtre) et de l'etat global de l'image ;
+	// ligne identique a l'image precedente : ses pixels des couches sont repris tels quels, avec ce qu'elle apportait aux bornes
+	uint64_t RowKey[240] = {}, GlobKey = 0;
+	bool RowKeyOk[240] = {};
+	uint8_t RowGMask[240] = {}, RowFix[240] = {}, RowL0Uni[240] = {}, RowL0Has[240] = {};
+	uint32_t RowL0First[240] = {};
+	int RowShRule[240] = {};
+	uint32_t RowHits = 0, RowMiss = 0, ShiftFrames = 0;
+	bool MatShifted = false; // materiaux decales par un defilement vertical cette image (version a changer)
 	uint8_t Dirty[4][240] = {};
 	bool HashValid = false;
 	// perf : lignes HD qui avaient du contenu a l'image precedente (0..3 = L0..L3, 4 = fixe, 5..12 = groupes, 13 = ombres) ;
@@ -539,7 +549,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	bool anyRamp = false;
 	for(int g = 0; g < nG; g++) anyRamp = anyRamp || dio.GroupRamp[g];
 	anyRamp = (anyRamp || rt.HasLayerH) && rt.TopDown; // niveaux : aussi pour la hauteur du sol sous les sprites
-	if(anyRamp) { rt.LevSd.assign((size_t)sdW * sdH, 255); rt.GrpSd.assign((size_t)sdW * sdH, 0); }
+	if(anyRamp && (rt.LevSd.size() != (size_t)sdW * sdH || rt.GrpSd.size() != (size_t)sdW * sdH)) { rt.LevSd.assign((size_t)sdW * sdH, 255); rt.GrpSd.assign((size_t)sdW * sdH, 0); }
 	const bool disT = pack.DisableOriginalTiles, disS = pack.DisableOriginalSprites;
 	auto recColor = [&](int s, const SnesHdDioPixel& r, uint32_t u, uint32_t v) -> uint32_t {
 		const bool spr = s == 4;
@@ -793,16 +803,161 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 	std::vector<uint8_t> l0Uni((size_t)nBands, 1);
 	std::vector<uint32_t> l0First((size_t)nBands, 0u);
 	std::vector<uint8_t> l0Has((size_t)nBands, 0);
+	// couches incrementales : etat global de l'image (affectations, tables des Z, options) ; s'il change, toutes les lignes sont refaites
+	auto mix64 = [](uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); return h * 0xFF51AFD7ED558CCDull; };
+	uint64_t glob = 0x1234567ull;
+	{
+		for(int b = 0; b < 4; b++) for(int p2 = 0; p2 < 2; p2++) glob = mix64(glob, (uint64_t)(bgLayer[b][p2] + 64));
+		for(int p2 = 0; p2 < 4; p2++) glob = mix64(glob, (uint64_t)(sprLayer[p2] + 64));
+		for(int sl : slotLayer) glob = mix64(glob, (uint64_t)(sl + 64));
+		for(int zz = 0; zz < 256; zz++) glob = mix64(glob, (uint64_t)(uint8_t)zSrc[zz] | ((uint64_t)zSub[zz] << 8) | ((uint64_t)ppuZ[zz] << 16) | ((uint64_t)(uint8_t)zAlt[zz] << 24) | ((uint64_t)bgMaster[zz] << 32) | ((uint64_t)gpuZ[zz] << 40));
+		glob = mix64(glob, (uint64_t)flatPre | ((uint64_t)sky << 8) | ((uint64_t)gpuAny << 9) | ((uint64_t)anyRamp << 10) | ((uint64_t)shadowsOn << 11) | ((uint64_t)disT << 12) | ((uint64_t)disS << 13) | ((uint64_t)nG << 16));
+		glob = mix64(glob, ((uint64_t)W << 32) | H); glob = mix64(glob, S);
+		glob = mix64(glob, ((uint64_t)(uint32_t)f.SrcX << 48) ^ ((uint64_t)(uint32_t)f.SrcY << 32) ^ ((uint64_t)(uint32_t)f.DstX << 16) ^ (uint64_t)(uint32_t)f.DstY);
+		glob = mix64(glob, (uint64_t)f.BgPileMask | ((uint64_t)(f.TrCol != nullptr) << 8) | ((uint64_t)(f.OwnG != nullptr) << 9) | ((uint64_t)(f.OwnSl != nullptr) << 10) | ((uint64_t)(hideM != nullptr) << 11));
+		if(f.Palette) { for(uint32_t c = 0; c < 0x8000; c += 1) glob = mix64(glob, f.Palette[c]); }
+		bool texAnim = false;
+		for(uint32_t i = 0; i < f.SetTexN; i++) {
+			const SnesHdSetTextureInfo* tr = f.SetTex ? f.SetTex[i] : nullptr;
+			glob = mix64(glob, (uint64_t)(uintptr_t)tr);
+			if(tr && (tr->SpeedX != 0.0f || tr->SpeedY != 0.0f || tr->Frames > 1 || tr->WaveAmp != 0.0f || tr->WaveAmpY != 0.0f)) texAnim = true;
+		}
+		if(texAnim) glob = mix64(glob, f.FrameNumber); // texture animee : tout est refait a chaque image
+	}
+	const bool rowCacheOn = dio.RowCache && !dio.DebugLayers && sdH <= 240;
+	const bool globSame = rowCacheOn && glob == rt.GlobKey;
+	rt.GlobKey = glob;
+	if(!globSame) { for(int r = 0; r < 240; r++) rt.RowKeyOk[r] = false; } // aussi cache coupe : rien n'est repris a la reprise
+	// empreinte de chaque ligne SNES (sans son numero : une ligne decalee par un defilement vertical garde la meme) : releve PPU (5 sources),
+	// image 2D, Z et captures du filtre sur ses S lignes HD, objets, ombres
+	std::vector<uint64_t> rowKeyNew(rowCacheOn ? sdH : 0, 0ull);
+	if(rowCacheOn) {
+		auto keyBand = [&](int band) {
+			const uint32_t r0 = (uint32_t)band * sdH / (uint32_t)nBands, r1 = (uint32_t)(band + 1) * sdH / (uint32_t)nBands;
+			for(uint32_t cy = r0; cy < r1; cy++) {
+				const int snesY = (int)cy - f.DstY + f.SrcY;
+				const bool rowOk = snesY >= 0 && snesY < 239;
+				const SnesHdDioPixel* rec = rowOk ? f.Rec + (size_t)snesY * SnesHdDioSources * 256 : nullptr;
+				const uint32_t hy = cy * S, hyEnd = std::min(H, hy + S);
+				uint64_t k = mix64(glob, 0x5EEDull);
+				auto addBytes = [&](const void* p, size_t n) {
+					const uint8_t* b = (const uint8_t*)p;
+					size_t j = 0;
+					for(; j + 8 <= n; j += 8) { uint64_t w; memcpy(&w, b + j, 8); k = mix64(k, w); }
+					uint64_t w = 0; if(j < n) { memcpy(&w, b + j, n - j); k = mix64(k, w ^ 0xA5ull); }
+				};
+				if(rec) { addBytes(rec, sizeof(SnesHdDioPixel) * SnesHdDioSources * 256); k = mix64(k, f.Backdrop ? f.Backdrop[snesY] : 0); }
+				else k = mix64(k, 0xDEADull);
+				const size_t o0 = (size_t)hy * W, nPx = (size_t)(hyEnd - hy) * W;
+				addBytes(f.Out + o0, nPx * 4); addBytes(f.Z + o0, nPx);
+				if(f.TrCol) { addBytes(f.TrCol + o0, nPx * 4); addBytes(f.TrZ + o0, nPx); }
+				if(f.TrG) addBytes(f.TrG + o0, nPx);
+				if(f.OwnG) addBytes(f.OwnG + o0, nPx);
+				if(f.OwnSl) addBytes(f.OwnSl + o0, nPx * 2);
+				if(f.TrSl) addBytes(f.TrSl + o0, nPx * 2);
+				for(int m = 0; f.BgCol && m < 4; m++) { if(!(f.BgPileMask & (1u << m))) continue; addBytes(f.BgCol + (size_t)m * pixels + o0, nPx * 4); addBytes(f.BgZ + (size_t)m * pixels + o0, nPx); }
+				if(rowOk && hideM) addBytes(hideM + (size_t)snesY * 256, 256);
+				if(rowOk && shadowsOn) { addBytes(rt.ShSd.data() + (size_t)snesY * 256, 256 * sizeof(int16_t)); addBytes(rt.ShSrc.data() + (size_t)snesY * 256, 256); }
+				rowKeyNew[cy] = k;
+			}
+		};
+		if(nBands > 1) f.Pool->Run(nBands, [&](int t) { keyBand(t); });
+		else keyBand(0);
+		// defilement vertical : decalage (lignes SNES) qui retrouve le plus de lignes de l'image precedente ; s'il fait mieux que « pas de
+		// decalage », les couches, les materiaux et les tableaux par ligne de l'image precedente sont decales, puis chaque ligne est verifiee
+		if(globSame && sdH > 16) {
+			int bestD = 0, bestN = -1, n0 = 0;
+			for(int dd = -32; dd <= 32; dd++) {
+				int n = 0;
+				for(int cy = 0; cy < (int)sdH; cy++) {
+					const int src = cy - dd;
+					if(src < 0 || src >= (int)sdH || src >= 240 || !rt.RowKeyOk[src]) continue;
+					if(rt.RowKey[src] == rowKeyNew[(size_t)cy]) n++;
+				}
+				if(dd == 0) n0 = n;
+				if(n > bestN || (n == bestN && std::abs(dd) < std::abs(bestD))) { bestN = n; bestD = dd; }
+			}
+			if(bestD != 0 && bestN > n0 && bestN >= 8) {
+				const int dd = bestD, ad = std::abs(dd);
+				const size_t moveRows = (size_t)(H - (uint32_t)std::min<uint32_t>(H, (uint32_t)ad * S));
+				auto shiftBuf = [&](std::vector<uint32_t>& b) {
+					if(b.size() != pixels || moveRows == 0) return;
+					uint32_t* p = b.data();
+					if(dd > 0) memmove(p + (size_t)ad * S * W, p, moveRows * W * sizeof(uint32_t));
+					else memmove(p, p + (size_t)ad * S * W, moveRows * W * sizeof(uint32_t));
+				};
+				// couches a decaler (une tache par image, en parallele)
+				std::vector<std::vector<uint32_t>*> bufs;
+				for(int k2 = 0; k2 < 4; k2++) bufs.push_back(&rt.L[k2]);
+				bufs.push_back(&rt.Fix);
+				for(int g = 0; g < nG; g++) bufs.push_back(&rt.G[g]);
+				if(shadowsOn) bufs.push_back(&rt.Sh);
+				for(int t = 0; t < 12; t++) { if(rt.Mat[t].size() == pixels) bufs.push_back(&rt.Mat[t]); }
+				if(f.Pool && f.Pool->Size() > 1) f.Pool->Run((int)bufs.size(), [&](int i) { shiftBuf(*bufs[(size_t)i]); });
+				else for(auto* b : bufs) shiftBuf(*b);
+				for(int b = 0; b < 14; b++) { // lignes HD utilisees : decalees, lignes liberees a vider
+					std::vector<uint8_t>& u = rt.RowUsed[b];
+					if(u.size() != H) continue;
+					if(dd > 0) { memmove(u.data() + (size_t)ad * S, u.data(), moveRows); memset(u.data(), 1, std::min<size_t>(H, (size_t)ad * S)); }
+					else { memmove(u.data(), u.data() + (size_t)ad * S, moveRows); memset(u.data() + moveRows, 1, H - moveRows); }
+				}
+				auto shiftSd = [&](auto& v) { // tableaux par pixel SNES (LevSd, GrpSd, SprSd)
+					if(v.size() != (size_t)sdW * sdH) return;
+					const size_t mr = (size_t)(sdH - (uint32_t)std::min<int>(ad, (int)sdH)) * sdW;
+					if(dd > 0) memmove(v.data() + (size_t)ad * sdW, v.data(), mr * sizeof(v[0]));
+					else memmove(v.data(), v.data() + (size_t)ad * sdW, mr * sizeof(v[0]));
+				};
+				shiftSd(rt.LevSd); shiftSd(rt.GrpSd); shiftSd(rt.SprSd);
+				auto shiftRow = [&](auto* arr, auto fill) { // tableaux par ligne SNES (240)
+					const int n = (int)std::min<uint32_t>(sdH, 240);
+					if(dd > 0) { for(int r = n - 1; r >= 0; r--) arr[r] = (r - dd >= 0) ? arr[r - dd] : fill; }
+					else { for(int r = 0; r < n; r++) arr[r] = (r - dd < n) ? arr[r - dd] : fill; }
+				};
+				shiftRow(rt.RowKey, (uint64_t)0); shiftRow(rt.RowKeyOk, false); shiftRow(rt.RowGMask, (uint8_t)0); shiftRow(rt.RowFix, (uint8_t)0);
+				shiftRow(rt.RowShRule, (int)INT32_MAX); shiftRow(rt.RowL0Uni, (uint8_t)1); shiftRow(rt.RowL0Has, (uint8_t)0); shiftRow(rt.RowL0First, (uint32_t)0);
+				for(int k2 = 0; k2 < 4; k2++) shiftRow(rt.RowHashNew[k2], (uint32_t)0); // RowHash (contenu du GPU) n'est pas decale : les lignes decalees seront renvoyees
+				shiftRow(rt.MatRowKey, (uint64_t)0); shiftRow(rt.MatRowOk, false); shiftRow(rt.MatRowMask, (uint16_t)0);
+				rt.MatShifted = true;
+				rt.ShiftFrames++;
+			}
+		}
+	}
+	std::vector<uint32_t> bandHits((size_t)nBands, 0), bandMiss((size_t)nBands, 0);
 	// cache par pixel SNES des sources relevees (calcule une fois par ligne SNES) : source, couche, Z, groupe, tries par Z decroissant
 	struct RcSet { int8_t n; int8_t s[5]; int8_t lay[5]; uint8_t zc[5]; uint8_t grp[5]; };
 	auto build = [&](int band) {
 		const uint32_t y0 = (uint32_t)band * bandH, y1 = std::min(H, y0 + bandH);
 		std::vector<RcSet> rcRow(sdW);
 		uint32_t hsh[4] = {};
+		uint8_t rowGM = 0, rowFixF = 0, rowL0Uni = 1, rowL0Has = 0;
+		uint32_t rowL0First = 0;
+		int rowSh = INT32_MAX;
 		for(uint32_t hy = y0; hy < y1; hy++) {
 			const int snesY = (int)(hy / S) - f.DstY + f.SrcY;
 			const bool rowOk = snesY >= 0 && snesY < 239;
 			const SnesHdDioPixel* rec = rowOk ? f.Rec + (size_t)snesY * SnesHdDioSources * 256 : nullptr;
+			if(hy % S == 0) { rowGM = 0; rowFixF = 0; rowL0Uni = 1; rowL0Has = 0; rowL0First = 0; rowSh = INT32_MAX; }
+			if(hy % S == 0 && rowCacheOn) {
+				const uint32_t cy = hy / S;
+				const uint32_t hyEnd = std::min(y1, hy + S);
+				const uint64_t k = cy < rowKeyNew.size() ? rowKeyNew[cy] : 0ull;
+				if(cy < 240 && rt.RowKeyOk[cy] && rt.RowKey[cy] == k && hyEnd == hy + S) {
+					// ligne identique : couches, ombres, sol sous les sprites (LevSd, GrpSd, SprSd) et empreintes d'envoi gardes ; bornes mises a jour
+					const int a = (int)hy, b2 = (int)hyEnd - 1;
+					for(int g = 0; g < 8; g++) { if(rt.RowGMask[cy] & (1u << g)) { const size_t kk = (size_t)band * 8 + (size_t)g; gMin[kk] = std::min(gMin[kk], a); gMax[kk] = std::max(gMax[kk], b2); } }
+					if(rt.RowFix[cy]) { fixMin[band] = std::min(fixMin[band], a); fixMax[band] = std::max(fixMax[band], b2); }
+					if(rt.RowShRule[cy] != INT32_MAX) { sMin[band] = std::min(sMin[band], a); sMax[band] = std::max(sMax[band], b2); sRule[band] = std::min(sRule[band], rt.RowShRule[cy]); }
+					if(rt.RowL0Has[cy]) {
+						if(!l0Has[band]) { l0Has[band] = 1; l0First[band] = rt.RowL0First[cy]; l0Uni[band] = rt.RowL0Uni[cy]; }
+						else if(l0Uni[band] && (!rt.RowL0Uni[cy] || rt.RowL0First[cy] != l0First[band])) l0Uni[band] = 0;
+					}
+					bandHits[(size_t)band]++;
+					hy = hyEnd - 1;
+					continue;
+				}
+				if(cy < 240) { rt.RowKey[cy] = k; rt.RowKeyOk[cy] = hyEnd == hy + S; }
+				bandMiss[(size_t)band]++;
+			}
 			const uint32_t bdc = rowOk ? (f.Palette[f.Backdrop[snesY] & 0x7FFF] | 0xFF000000u) : 0xFF000000u;
 			const uint32_t v = hy % S;
 			if(v == 0 || hy == y0) {
@@ -851,6 +1006,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 							if(col >> 24) {
 								shv = col;
 								sMin[band] = std::min(sMin[band], (int)hy); sMax[band] = std::max(sMax[band], (int)hy); sRule[band] = std::min(sRule[band], shr);
+								rowSh = std::min(rowSh, shr);
 							}
 						}
 					}
@@ -965,7 +1121,7 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				}
 				if(hx % S == S / 2 && v == S / 2 && hx / S < sdW && hy / S < sdH) rt.SprSd[(size_t)(hy / S) * sdW + hx / S] =
 					(own == SnesHdDioOff) ? 0 : (ownG > 0 && dio.GroupStand[ownG - 1]) ? (uint8_t)(1 + ownG) : ((src == 4 && own < 4 && !((flatPre >> own) & 1u)) ? 1 : 0);
-				auto markG = [&](int g) { const size_t k = (size_t)band * 8 + (size_t)g; gMin[k] = std::min(gMin[k], (int)hy); gMax[k] = std::max(gMax[k], (int)hy); };
+				auto markG = [&](int g) { const size_t k = (size_t)band * 8 + (size_t)g; gMin[k] = std::min(gMin[k], (int)hy); gMax[k] = std::max(gMax[k], (int)hy); rowGM |= (uint8_t)(1u << g); };
 				int ownRank;
 				if(own == SnesHdDioOff) {
 					ownRank = 6; // source retiree : rien n'est pose, tout ce qui est derriere peut se voir
@@ -1116,6 +1272,8 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 				for(int k = 0; k < 4; k++) hsh[k] = (hsh[k] ^ lv[k]) * 16777619u;
 				if(!l0Has[band]) { l0Has[band] = 1; l0First[band] = lv[0]; }
 				else if(l0Uni[band] && lv[0] != l0First[band]) l0Uni[band] = 0;
+				if(!rowL0Has) { rowL0Has = 1; rowL0First = lv[0]; }
+				else if(rowL0Uni && lv[0] != rowL0First) rowL0Uni = 0;
 				// ecriture des seuls pixels non vides (les lignes ont ete videes au debut si besoin)
 				for(int k = 0; k < 4; k++) { if(lv[k]) { rowBuf[k][i] = lv[k]; rowHas[k] = 1; } }
 				if(fx) { rowBuf[4][i] = fx; rowHas[4] = 1; }
@@ -1125,15 +1283,21 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 			for(int b = 0; b < 14; b++) { if(rowBuf[b]) rt.RowUsed[b][hy] = rowHas[b]; }
 			if(v == S - 1 || hy + 1 == y1) {
 				const uint32_t sdRow = hy / S;
-				if(sdRow < 240) { for(int k = 0; k < 4; k++) rt.RowHashNew[k][sdRow] = hsh[k]; }
+				if(sdRow < 240) {
+					for(int k = 0; k < 4; k++) rt.RowHashNew[k][sdRow] = hsh[k];
+					// ce que la ligne apporte aux bornes (repris tel quel si elle est identique a l'image suivante)
+					rt.RowGMask[sdRow] = rowGM; rt.RowFix[sdRow] = (uint8_t)(rowFixF | (fixRow ? 1 : 0)); rt.RowShRule[sdRow] = rowSh;
+					rt.RowL0Uni[sdRow] = rowL0Uni; rt.RowL0Has[sdRow] = rowL0Has; rt.RowL0First[sdRow] = rowL0First;
+				}
 			}
-			if(fixRow) { fixMin[band] = std::min(fixMin[band], (int)hy); fixMax[band] = std::max(fixMax[band], (int)hy); }
+			if(fixRow) { fixMin[band] = std::min(fixMin[band], (int)hy); fixMax[band] = std::max(fixMax[band], (int)hy); rowFixF = 1; }
 		}
 	};
 	const auto tBuild = std::chrono::steady_clock::now();
 	if(nBands > 1) f.Pool->Run(nBands, [&](int t) { build(t); });
 	else build(0);
 	const auto tBuilt = std::chrono::steady_clock::now();
+	for(int b = 0; b < nBands; b++) { rt.RowHits += bandHits[(size_t)b]; rt.RowMiss += bandMiss[(size_t)b]; }
 	if(dio.DebugLayers && (rt.Calls % 120) == 1 && rt.DbgOwn.size() == (size_t)sdW * sdH) {
 		// journal : affectation des sources et nombre de pixels SNES visibles par couche
 		int cnt[16] = {};
@@ -1870,75 +2034,101 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		MessageManager::Log(m);
 	}
 	if(matOn && !scene.Lights.Active) { matOn = false; LogOnce(rt, 25, "<setTexture> : materiaux (normal= / roughness= / ao=) ignores : aucune <DioramaLight> active (ambient, sun ou point sans tile=)."); }
-	uint64_t matKey = 1469598103934665603ull;
-	if(matOn && f.Rec) {
-		for(uint32_t cy = 0; cy < sdH; cy++) {
-			const int snesY = (int)cy - f.DstY + f.SrcY;
-			if(snesY < 0 || snesY >= 239) continue;
-			const SnesHdDioPixel* rec = f.Rec + (size_t)snesY * SnesHdDioSources * 256;
-			for(int sb = 0; sb < 4; sb++) {
-				for(uint32_t cx = 0; cx < sdW; cx++) {
-					const int sx = (int)cx - f.DstX + f.SrcX;
-					if(sx < 0 || sx >= 256) continue;
-					const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
-					if(!(r.Flags & 1) || !r.TexSlot) continue;
-					matKey = (matKey ^ ((uint64_t)r.TexSlot | ((uint64_t)r.WX << 8) | ((uint64_t)r.WY << 24) | ((uint64_t)(r.Flags & 9) << 40) | ((uint64_t)cx << 44) | ((uint64_t)cy << 54) | ((uint64_t)sb << 62))) * 1099511628211ull;
-				}
-			}
-		}
-		for(int b = 0; b < 4; b++) for(int p2 = 0; p2 < 2; p2++) matKey = (matKey ^ (uint64_t)(bgLayer[b][p2] + 16)) * 1099511628211ull;
-		matKey ^= ((uint64_t)W << 32) ^ (uint64_t)H ^ ((uint64_t)nG << 20);
+	// par ligne SNES : empreinte des pixels de BG textures (case, position monde, priorite) ; ligne identique (et etat global identique, materiau
+	// fixe) : ses lignes HD de materiau sont gardees ; sinon recalculees. Le GPU ne renvoie les images que si une ligne a change.
+	uint64_t matGlob = 0x51ED27ull;
+	if(matOn) {
+		auto mixm = [](uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); return h * 0xFF51AFD7ED558CCDull; };
+		for(int b = 0; b < 4; b++) for(int p2 = 0; p2 < 2; p2++) matGlob = mixm(matGlob, (uint64_t)(bgLayer[b][p2] + 64));
+		matGlob = mixm(matGlob, ((uint64_t)W << 32) | H); matGlob = mixm(matGlob, ((uint64_t)S << 8) | (uint64_t)nG);
+		matGlob = mixm(matGlob, ((uint64_t)(uint32_t)f.SrcX << 48) ^ ((uint64_t)(uint32_t)f.SrcY << 32) ^ ((uint64_t)(uint32_t)f.DstX << 16) ^ (uint64_t)(uint32_t)f.DstY);
+		for(uint32_t i = 0; i < f.SetTexN; i++) matGlob = mixm(matGlob, (uint64_t)(uintptr_t)(f.SetTex ? f.SetTex[i] : nullptr));
+		if(matAnim) matGlob = mixm(matGlob, f.FrameNumber);
 	}
-	const bool matReuse = matOn && !matAnim && matKey == rt.MatKey && rt.MatVer > 0;
-	if(matOn && f.Rec && !matReuse) {
-		rt.MatKey = matKey; rt.MatVer++;
-		for(int t = 0; t < nMat; t++) { // lignes de l'image precedente : videes
-			if(rt.Mat[t].size() != (size_t)W * H) { rt.Mat[t].assign((size_t)W * H, 0u); rt.MatY0[t] = rt.MatY1[t] = -1; }
-			else if(rt.MatY0[t] >= 0) memset(rt.Mat[t].data() + (size_t)rt.MatY0[t] * W, 0, (size_t)(rt.MatY1[t] - rt.MatY0[t] + 1) * W * sizeof(uint32_t));
-		}
+	if(matOn && f.Rec) {
+		bool resized = false;
+		for(int t = 0; t < nMat; t++) { if(rt.Mat[t].size() != (size_t)W * H) { rt.Mat[t].assign((size_t)W * H, 0u); resized = true; } }
+		const bool globOk = !resized && matGlob == rt.MatGlob && rt.MatVer > 0;
+		rt.MatGlob = matGlob;
+		if(!globOk) { for(int r = 0; r < 240; r++) rt.MatRowOk[r] = false; }
 		const int nMb = (f.Pool && sdH >= 32) ? 8 : 1;
 		std::vector<std::array<int, 24>> mmB((size_t)nMb);
+		std::vector<uint8_t> chgB((size_t)nMb, 0);
 		auto matBand = [&](int band) {
 			std::array<int, 24>& mm = mmB[(size_t)band];
 			for(int t = 0; t < 12; t++) { mm[t * 2] = INT32_MAX; mm[t * 2 + 1] = -1; }
 			const uint32_t r0 = (uint32_t)band * sdH / (uint32_t)nMb, r1 = (uint32_t)(band + 1) * sdH / (uint32_t)nMb;
 			for(uint32_t cy = r0; cy < r1; cy++) {
 				const int snesY = (int)cy - f.DstY + f.SrcY;
-				if(snesY < 0 || snesY >= 239) continue;
-				const SnesHdDioPixel* rec = f.Rec + (size_t)snesY * SnesHdDioSources * 256;
-				for(uint32_t cx = 0; cx < sdW; cx++) {
-					const int sx = (int)cx - f.DstX + f.SrcX;
-					if(sx < 0 || sx >= 256) continue;
-					int bestS[12], bestZ[12];
-					for(int t = 0; t < nMat; t++) { bestS[t] = -1; bestZ[t] = -1; }
-					bool any = false;
+				const SnesHdDioPixel* rec = (snesY >= 0 && snesY < 239) ? f.Rec + (size_t)snesY * SnesHdDioSources * 256 : nullptr;
+				// empreinte de la ligne
+				uint64_t k = 1469598103934665603ull; // sans le numero de ligne : une ligne decalee par un defilement garde son empreinte
+				if(rec) {
 					for(int sb = 0; sb < 4; sb++) {
-						const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
-						if(!(r.Flags & 1) || !r.TexSlot || r.TexSlot > f.SetTexN || !f.SetTex[r.TexSlot - 1] || !f.SetTex[r.TexSlot - 1]->HasMaterial()) continue;
-						const int hib = (r.Flags & 8) ? 1 : 0;
-						const int lay = bgLayer[sb][hib];
-						if(lay == SnesHdDioOff || lay == SnesHdDioFixed || lay < 0 || lay > 3) continue;
-						const int g = nG > 0 ? groupOf(r) : 0;
-						const int t = g > 0 ? 4 + g - 1 : lay;
-						const int z = 20 + r.Prio * 4 + hib * 2;
-						if(z > bestZ[t]) { bestZ[t] = z; bestS[t] = sb; any = true; }
-					}
-					if(!any) continue;
-					for(int t = 0; t < nMat; t++) {
-						if(bestS[t] < 0) continue;
-						const SnesHdDioPixel& r = rec[(size_t)bestS[t] * 256 + sx];
-						const SnesHdSetTextureInfo& tr = *f.SetTex[r.TexSlot - 1];
-						for(uint32_t v = 0; v < S; v++) {
-							uint32_t* row = rt.Mat[t].data() + (size_t)(cy * S + v) * W + (size_t)cx * S;
-							for(uint32_t u = 0; u < S; u++) row[u] = SnesHdSetTexMaterial(tr, r.WX, r.WY, u, v, S, f.FrameNumber);
+						for(uint32_t cx = 0; cx < sdW; cx++) {
+							const int sx = (int)cx - f.DstX + f.SrcX;
+							if(sx < 0 || sx >= 256) continue;
+							const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
+							if(!(r.Flags & 1) || !r.TexSlot) continue;
+							k = (k ^ ((uint64_t)r.TexSlot | ((uint64_t)r.WX << 8) | ((uint64_t)r.WY << 24) | ((uint64_t)(r.Flags & 9) << 40) | ((uint64_t)r.Prio << 44) | ((uint64_t)cx << 48) | ((uint64_t)sb << 62)
+								^ ((uint64_t)(uintptr_t)r.Tile << 3) ^ r.Hash)) * 1099511628211ull;
 						}
-						mm[t * 2] = std::min(mm[t * 2], (int)(cy * S)); mm[t * 2 + 1] = std::max(mm[t * 2 + 1], (int)(cy * S + S - 1));
 					}
 				}
+				if(cy < 240 && rt.MatRowOk[cy] && rt.MatRowKey[cy] == k) { // ligne gardee
+					for(int t = 0; t < nMat; t++) { if(rt.MatRowMask[cy] & (1u << t)) { mm[t * 2] = std::min(mm[t * 2], (int)(cy * S)); mm[t * 2 + 1] = std::max(mm[t * 2 + 1], (int)(cy * S + S - 1)); } }
+					continue;
+				}
+				chgB[(size_t)band] = 1;
+				for(int t = 0; t < nMat; t++) memset(rt.Mat[t].data() + (size_t)cy * S * W, 0, (size_t)S * W * sizeof(uint32_t));
+				uint32_t mask = 0;
+				if(rec) {
+					for(uint32_t cx = 0; cx < sdW; cx++) {
+						const int sx = (int)cx - f.DstX + f.SrcX;
+						if(sx < 0 || sx >= 256) continue;
+						int bestS[12], bestZ[12];
+						for(int t = 0; t < nMat; t++) { bestS[t] = -1; bestZ[t] = -1; }
+						bool any = false;
+						for(int sb = 0; sb < 4; sb++) {
+							const SnesHdDioPixel& r = rec[(size_t)sb * 256 + sx];
+							if(!(r.Flags & 1) || !r.TexSlot || r.TexSlot > f.SetTexN || !f.SetTex[r.TexSlot - 1] || !f.SetTex[r.TexSlot - 1]->HasMaterial()) continue;
+							const int hib = (r.Flags & 8) ? 1 : 0;
+							const int lay = bgLayer[sb][hib];
+							if(lay == SnesHdDioOff || lay == SnesHdDioFixed || lay < 0 || lay > 3) continue;
+							const int g = nG > 0 ? groupOf(r) : 0;
+							const int t = g > 0 ? 4 + g - 1 : lay;
+							const int z = 20 + r.Prio * 4 + hib * 2;
+							if(z > bestZ[t]) { bestZ[t] = z; bestS[t] = sb; any = true; }
+						}
+						if(!any) continue;
+						for(int t = 0; t < nMat; t++) {
+							if(bestS[t] < 0) continue;
+							const SnesHdDioPixel& r = rec[(size_t)bestS[t] * 256 + sx];
+							const SnesHdSetTextureInfo& tr = *f.SetTex[r.TexSlot - 1];
+							uint32_t blk[16 * 16];
+							if(S <= 16) {
+								SnesHdSetTexMaterialBlock(tr, r.WX, r.WY, S, f.FrameNumber, blk);
+								for(uint32_t v = 0; v < S; v++) memcpy(rt.Mat[t].data() + (size_t)(cy * S + v) * W + (size_t)cx * S, blk + v * S, S * sizeof(uint32_t));
+							} else {
+								for(uint32_t v = 0; v < S; v++) {
+									uint32_t* row = rt.Mat[t].data() + (size_t)(cy * S + v) * W + (size_t)cx * S;
+									for(uint32_t u = 0; u < S; u++) row[u] = SnesHdSetTexMaterial(tr, r.WX, r.WY, u, v, S, f.FrameNumber);
+								}
+							}
+							mask |= 1u << t;
+						}
+					}
+				}
+				for(int t = 0; t < nMat; t++) { if(mask & (1u << t)) { mm[t * 2] = std::min(mm[t * 2], (int)(cy * S)); mm[t * 2 + 1] = std::max(mm[t * 2 + 1], (int)(cy * S + S - 1)); } }
+				if(cy < 240) { rt.MatRowKey[cy] = k; rt.MatRowOk[cy] = true; rt.MatRowMask[cy] = (uint16_t)mask; }
 			}
 		};
 		if(nMb > 1) f.Pool->Run(nMb, [&](int t) { matBand(t); });
 		else matBand(0);
+		bool changed = !globOk || rt.MatShifted;
+		rt.MatShifted = false;
+		for(int b = 0; b < nMb; b++) changed = changed || chgB[(size_t)b];
+		if(changed) rt.MatVer++;
 		for(int t = 0; t < nMat; t++) {
 			for(int b = 0; b < nMb; b++) { matMin[t] = std::min(matMin[t], mmB[(size_t)b][t * 2]); matMax[t] = std::max(matMax[t], mmB[(size_t)b][t * 2 + 1]); }
 			rt.MatY0[t] = matMax[t] >= 0 ? matMin[t] : -1; rt.MatY1[t] = matMax[t] >= 0 ? std::min(matMax[t], (int)H - 1) : -1;
@@ -2440,10 +2630,16 @@ bool SnesHdDioRun(SnesHdDioRuntime& rt, SnesHdPackData& pack, const SnesHdDioFra
 		auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 		rt.MsBuild += ms(tBuild, tBuilt); rt.MsScene += ms(tBuilt, tGpu); rt.MsGpu += ms(tGpu, tEnd);
 		if(++rt.MsFrames >= 300) {
-			char tb[220];
+			char tb[360];
 			snprintf(tb, sizeof(tb), "[HD-SNES-DIORAMA] ms/image : couches %.2f, scene (ombres, pieds, objets...) %.2f, GPU envoi + relecture %.2f%s",
 				rt.MsBuild / rt.MsFrames, rt.MsScene / rt.MsFrames, rt.MsGpu / rt.MsFrames, dio.Async ? " (async=on)" : "");
 			MessageManager::Log(tb);
+			if(rt.RowHits + rt.RowMiss > 0) {
+				snprintf(tb, sizeof(tb), "[HD-SNES-DIORAMA] couches incrementales : %.0f %% des lignes SNES reprises de l'image precedente, %u image(s) decalee(s) (defilement vertical)%s",
+					100.0 * rt.RowHits / (double)(rt.RowHits + rt.RowMiss), rt.ShiftFrames, dio.RowCache ? "" : " (rowcache=off)");
+				MessageManager::Log(tb);
+			} else if(!dio.RowCache) MessageManager::Log("[HD-SNES-DIORAMA] couches incrementales : coupees (rowcache=off)");
+			rt.RowHits = rt.RowMiss = 0; rt.ShiftFrames = 0;
 			// detail du GPU commun : envoi des textures, dessin, attente du rendu (Map), copie retournee (Flip)
 			const HdGpuTimes gt = gpu.TakeLayerTimes();
 			if(gt.Count > 0) {
