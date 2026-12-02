@@ -72,6 +72,8 @@ public:
 	// Meme attente que celle faite au debut de UpdateFrame, mais appelable AVANT, pour que
 	// le PPU puisse figer ses donnees HD sans toucher a celles en cours de lecture.
 	void WaitForPreviousDecode() { while(_frameChanged) {} }
+	// Redecode la derniere image sans attendre une nouvelle (pause de l'emulation avec <video> Game Boy). Non bloquant.
+	void RequestRedecode();
 	bool IsDecoding() { return _frameChanged; }
 
 	bool IsRunning();

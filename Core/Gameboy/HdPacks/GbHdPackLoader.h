@@ -241,6 +241,19 @@ struct GbHdConditionalBgm
 	std::vector<GbHdTerm> Terms;
 };
 
+// [termes]<play_conditional_sfx>album,piste[,multi=Y|N][,autostop=Y|N][,loop=Y|N][,gap=N][,max=N] : memes regles que le NES.
+// Le fichier de l'effet est dans GbHdPackData::SfxFiles (balise <sfx>). Une regle = un bit de SfxCondMask.
+struct GbHdConditionalSfx
+{
+	int SfxId = 0;
+	bool Multi = true;     // multi=Y : chaque front lance une instance (limite Max)
+	bool AutoStop = false; // autostop=Y : arret a la chute de la condition (ignore si Multi)
+	bool Loop = false;     // loop=Y : boucle tant que la condition est vraie
+	int Gap = 0;           // frames fausses toleres avant de considerer la condition tombee
+	int Max = 3;           // instances simultanees maximum pour la regle
+	std::vector<GbHdTerm> Terms;
+};
+
 // [fork GB] <setVariable> (doc 57) : variable qui choisit, a chaque image, une valeur de chemin de PNG ($nom dans <background>)
 struct GbHdVariable
 {
@@ -265,6 +278,24 @@ struct GbHdShadowKey
 };
 
 // Contenu d'un pack Game Boy (gb_hires.txt)
+// [fork GB] <video> (doc 64) : fichier MPEG-1 (pl_mpeg) et ses options. La lecture est dans GbHdVideoFilter.
+struct GbHdVideo
+{
+	std::string Path;                               // chemin complet
+	std::shared_ptr<std::vector<uint8_t>> FileData; // precharge en memoire (nullptr = lecture disque)
+	std::vector<GbHdTerm> Terms;                    // conditions (vide = toujours vrai)
+	bool PlayOnlyOnce = false;
+	bool PauseEmu = false;                         // mode = pause : emulation figee pendant la video
+	uint8_t SkipMask = 0;                          // skip : 1 = A, 2 = B, 4 = Start (0 = pas de saut)
+	bool MuteAudio = false;
+	bool AlphaEnable = true;                        // noir pur transparent
+	bool Stretch = false;                           // etire sur toute la zone visible
+	int LoopTargetFrame = 0;                        // 0 = arret, -1 = depuis le debut, N > 0 = frame N
+	int X = 0;                                      // pixels HD (sans etirement)
+	int Y = 0;
+	int Z = 99;                                     // echelle des <background> Game Boy (0 a 255)
+};
+
 struct GbHdPackData
 {
 	uint32_t Scale = 4;
@@ -303,6 +334,13 @@ struct GbHdPackData
 	std::map<int, GbHdBgmTrack> BgmFiles;
 	std::vector<GbHdConditionalBgm> ConditionalBgms;
 	std::shared_ptr<std::atomic<int32_t>> BgmRequest;
+	// Effets OGG : fichiers <sfx> (id = album * 256 + piste), regles <play_conditional_sfx> (64 au maximum),
+	// bit i de SfxCondMask = conditions de la regle i vraies a cette image (ecrit par le filtre HD)
+	std::map<int, std::string> SfxFiles;
+	std::vector<GbHdConditionalSfx> ConditionalSfxs;
+	std::shared_ptr<std::atomic<uint64_t>> SfxCondMask;
+	// <video> (doc 64) : une entree par balise, dans l'ordre du fichier
+	std::vector<GbHdVideo> Videos;
 	// Diorama et <DayNight> (doc 56) : regles au format NES, partagees entre le pack et la copie du filtre ; nullptr = aucune
 	std::shared_ptr<GbHdDiorama> Dio;
 	bool IsLoaded = false;

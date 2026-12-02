@@ -151,6 +151,15 @@ void VideoDecoder::DecodeFrame(bool forRewind)
 	_frameChanged = false;
 }
 
+void VideoDecoder::RequestRedecode()
+{
+	if(_decodeThread == nullptr || _frameChanged) {
+		return;
+	}
+	_frameChanged = true;
+	_waitForFrame.Signal();
+}
+
 void VideoDecoder::DecodeThread()
 {
 	//This thread will decode the PPU's output (color ID to RGB, intensify r/g/b and produce a HD version of the frame if needed)

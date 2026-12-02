@@ -33,7 +33,7 @@
         },
         {
           "name": "support.function.condition.mesen-nes-hd",
-          "match": "\\b(?:ppuMemoryCheckConstant|originPositionCheckY|originPositionCheckX|memoryCheckConstant|spriteAtPosition|ppuMemoryCheck|positionCheckY|tileAtPosition|positionCheckX|spriteNearby|memoryCheck|frameRange|tileNearby)\\b"
+          "match": "\\b(?:ppuMemoryCheckConstant|originPositionCheckX|originPositionCheckY|memoryCheckConstant|spriteAtPosition|positionCheckX|positionCheckY|ppuMemoryCheck|tileAtPosition|spriteNearby|memoryCheck|tileNearby|frameRange)\\b"
         },
         {
           "name": "constant.numeric.hash.mesen-nes-hd",
@@ -55,11 +55,11 @@
     },
     {
       "name": "keyword.control.tag.mesen-nes-hd",
-      "match": "<(?:play_conditional_bgm|play_conditional_sfx|disable_8bits_Sound|LoadingScreen|2DPerspective|tile_hvflip|setVariable|tile_hflip|widescreen|background|tile_vflip|condition|2DOverlay|addition|2DLiquid|overscan|fallback|include|options|patch|scale|alias|video|tile|img|sfx|bgm|ver)>"
+      "match": "<(?:play_conditional_bgm|play_conditional_sfx|disable_8bits_Sound|2DPerspective|LoadingScreen|tile_hvflip|setVariable|tile_hflip|widescreen|background|tile_vflip|condition|2DOverlay|overscan|2DLiquid|addition|fallback|include|options|scale|alias|patch|video|tile|bgm|ver|sfx|img)>"
     },
     {
       "name": "keyword.control.tag.mesen-nes-hd",
-      "match": "(?i:<(?:DioramaCameraDefault|watchMemoryAddress|DioramaCameraKeys|Ignore2DOverlays|DioramaOffCamera|DioramaExtend|DioramaClouds|DioramaCamera|DioramaNormal|DioramaObject|DioramaSkybox|DioramaIgnore|DioramaShadow|2DSpriteLight|DioramaDepth|DioramaLight|3DParticles|DioramaView|DioramaMist|Sprite2Obj|DioramaPad|DioramaFog|2DTexture|2DReflect|Tile2Obj|DayNight|Diorama)>)"
+      "match": "(?i:<(?:DioramaCameraDefault|watchMemoryAddress|DioramaCameraKeys|Ignore2DOverlays|DioramaOffCamera|DioramaNormal|DioramaExtend|2DSpriteLight|DioramaCamera|DioramaShadow|DioramaClouds|DioramaObject|DioramaSkybox|DioramaIgnore|DioramaLight|DioramaDepth|DioramaMist|DioramaView|3DParticles|DioramaFog|Sprite2Obj|DioramaPad|2DTexture|2DReflect|Tile2Obj|DayNight|Diorama)>)"
     },
     {
       "name": "invalid.illegal.tag.mesen-nes-hd",

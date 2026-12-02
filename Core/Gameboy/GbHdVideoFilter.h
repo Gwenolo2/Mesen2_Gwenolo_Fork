@@ -8,6 +8,12 @@
 #include "Gameboy/HdPacks/GbHdPackLoader.h"
 #include "Gameboy/HdPacks/GbHdThreadPool.h"
 #include "Shared/HdDayNight.h"
+#include "Shared/pl_mpeg.h"
+#include <functional>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 struct HdDioramaConfig;
 
@@ -33,6 +39,49 @@ struct GbHdTileMatch
 // <background> (signature SNES) : image ou dossier d'animation, remplace la couche de fond SD (tiles comprises),
 // luminosite, alpha, offsets, repetition X/Y, operateur de scroll. Z < spriteZ : derriere les sprites.
 // Tiles : bit de priorite GBC = spriteZ + 10 (devant les sprites), sinon spriteZ - 10 (derriere).
+// [fork GB] <video> : etat de lecture d'une entree de GbHdPackData::Videos (un plm_t par <video>)
+struct GbVideoPlayback
+{
+	plm_t* Player = nullptr;
+	bool HasPlayed = false;
+	double TimeAccumulator = 0.0;
+	bool PausedEmu = false;  // cette video a demande la pause de l'emulation
+	bool SkipArmed = false;  // saut possible : les boutons de saut ont ete relaches depuis le debut de la video
+	// Horloge reelle : pendant la pause de l'emulation, la video avance du temps reellement ecoule
+	std::chrono::steady_clock::time_point LastTick;
+	bool HasTick = false;
+	int Width = 0;
+	int Height = 0;
+	std::vector<uint8_t> Pixels; // BGRA, derniere image decodee
+
+	GbVideoPlayback() = default;
+	GbVideoPlayback(const GbVideoPlayback&) = delete;
+	GbVideoPlayback& operator=(const GbVideoPlayback&) = delete;
+	~GbVideoPlayback()
+	{
+		if(Player != nullptr) {
+			plm_destroy(Player);
+			Player = nullptr;
+		}
+	}
+};
+
+class Emulator;
+
+// [fork GB] <video> mode=pause : pendant la video, l'emulation est figee (Emulator::Pause) et un thread relance
+// le decodage de la derniere image a 60 Hz, pour que la video avance sur sa propre horloge.
+struct GbVideoPauseDriver
+{
+	std::atomic<bool> Run{false};
+	std::thread Thread;
+	Emulator* Emu = nullptr;
+	bool Holding = false; // true = emulation figee par ce pilote
+
+	void Start(Emulator* emu);
+	void Release(); // arrete le thread et relance l'emulation si ce pilote l'avait figee
+	~GbVideoPauseDriver() { Release(); }
+};
+
 class GbHdVideoFilter : public GbDefaultVideoFilter
 {
 private:
@@ -64,6 +113,10 @@ private:
 	bool NearbyAt(const GbHdCondition& c, int32_t ox, int32_t oy, uint8_t flags) const;
 	GbHdTileMatch FindTile(uint64_t hash, uint32_t palette, uint8_t flags, const std::vector<uint8_t>* mem, int32_t ox, int32_t oy, bool hasCtx) const;
 	std::vector<const GbHdBackground*> FindBackgrounds(const std::vector<uint8_t>* mem) const;
+	// [fork GB] <video> (doc 64) : une entree par <video> du pack ; lecture et dessin (z par pixel SD)
+	std::vector<std::unique_ptr<GbVideoPlayback>> _videoState;
+	GbVideoPauseDriver _pauseDriver;
+	void ProcessVideos(uint32_t* out, const std::vector<uint8_t>* mem, const std::function<void(std::vector<uint8_t>&)>& buildZmap);
 	// <2DOverlay> (docs/claude/09_2DOverlay.md) : simulation une fois par image, puis particules (test de Z par pixel SD),
 	// calques plein ecran et distorsion sur l'image finale
 	void SimulateOverlays(int32_t scrollX, int32_t scrollY, const std::vector<uint8_t>* mem);

@@ -33,7 +33,7 @@
         },
         {
           "name": "support.function.condition.mesen-gb-hd",
-          "match": "\\b(?:spriteAtPosition|tileAtPosition|spriteNearby|tileNearby|frameRange)\\b"
+          "match": "\\b(?:spriteAtPosition|tileAtPosition|spriteNearby|frameRange|tileNearby)\\b"
         },
         {
           "name": "constant.numeric.hash.mesen-gb-hd",
@@ -55,15 +55,15 @@
     },
     {
       "name": "keyword.control.tag.mesen-gb-hd",
-      "match": "<(?:disableOriginalTiles|play_conditional_bgm|tile_hvflip|setVariable|tile_vflip|tile_hflip|background|2DOverlay|muteAudio|condition|include|options|scale|tile|img|bgm)>"
+      "match": "<(?:play_conditional_bgm|disableOriginalTiles|setVariable|tile_hvflip|tile_hflip|background|tile_vflip|condition|muteAudio|2DOverlay|include|options|scale|video|tile|sfx|bgm|img)>"
     },
     {
       "name": "keyword.control.tag.mesen-gb-hd",
-      "match": "(?i:<(?:DioramaCameraDefault|watchMemoryAddress|DioramaCameraKeys|DioramaExtend|DioramaClouds|DioramaCamera|DioramaWindow|DioramaObject|DioramaSkybox|DioramaShadow|2DSpriteLight|DioramaDepth|DioramaLight|3DParticles|DioramaView|DioramaMist|DioramaPad|DioramaFog|DayNight|spriteZ|Diorama)>)"
+      "match": "(?i:<(?:DioramaCameraDefault|play_conditional_sfx|watchMemoryAddress|DioramaCameraKeys|DioramaExtend|DioramaWindow|2DSpriteLight|DioramaCamera|DioramaShadow|DioramaClouds|DioramaObject|DioramaSkybox|DioramaLight|DioramaDepth|DioramaMist|DioramaView|3DParticles|DioramaFog|DioramaPad|DayNight|spriteZ|Diorama)>)"
     },
     {
       "name": "invalid.deprecated.tag.mesen-gb-hd",
-      "match": "(?i:<(?:play_conditional_sfx|disable_8bits_Sound|Ignore2DOverlays|DioramaOffCamera|LoadingScreen|DioramaNormal|2DPerspective|DioramaIgnore|Sprite2Obj|widescreen|2DTexture|2DReflect|Tile2Obj|addition|2DLiquid|overscan|fallback|patch|alias|video|sfx|ver)>)"
+      "match": "(?i:<(?:play_conditional_sfx|disable_8bits_Sound|Ignore2DOverlays|DioramaOffCamera|DioramaNormal|2DPerspective|LoadingScreen|DioramaIgnore|widescreen|Sprite2Obj|2DTexture|2DReflect|overscan|Tile2Obj|2DLiquid|addition|fallback|alias|patch|video|ver|sfx)>)"
     },
     {
       "name": "invalid.illegal.tag.mesen-gb-hd",

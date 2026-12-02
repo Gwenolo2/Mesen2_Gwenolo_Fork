@@ -33,7 +33,13 @@ Référence complète : doc projet **19** (balises NES), doc projet **54** (dior
 - `<Ignore2DOverlays>tuile[,palette]` ou bloc `{ … }` : reste net pendant une distorsion.
 - `[cond]<DayNight>effets\jour_nuit.json[,clé=valeur]` (fiche 05 et 06 ; doc 55).
 - `<video>fichier,mode,saut,une_fois,muet,boucle,X,Y,Z,alpha,étirer` (MPEG-1).
-- Son : `<bgm>album,piste,fichier.ogg`, `<sfx>…`, `<play_conditional_bgm>`, `<play_conditional_sfx>`, `<disable_8bits_Sound>`.
+- Son : `<bgm>album,piste,fichier.ogg`, `<sfx>album,piste,fichier.ogg`, `<play_conditional_bgm>`, `<disable_8bits_Sound>`.
+- `[cond]<play_conditional_sfx>album,piste[,multi=Y|N][,autostop=Y|N][,loop=Y|N][,gap=N][,max=N]` (doc 63) : déclenchement sur front montant de la condition.
+  - `multi=Y` (défaut) : une instance par front montant, jusqu'à `max` (défaut 3) ; `multi=N` : pas de nouvelle instance tant que la précédente joue.
+  - `autostop=Y` (avec `multi=N`) : arrêt à la chute de la condition ; ignoré avec `multi=Y`.
+  - `loop=Y` : boucle tant que la condition est vraie. `gap=N` : images fausses tolérées (défaut 0).
+  - Un `<sfx>` de même album/piste doit être déclaré ; sinon message au chargement et la règle ne joue pas.
+  - Pas de limite globale de voix (`max` est par règle). Chargement d'un état : les instances s'arrêtent.
 - `<LoadingScreen>` : écran de chargement (doc 24).
 
 ## Diorama (3D) – voir fiche 06

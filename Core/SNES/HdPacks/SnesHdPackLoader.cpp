@@ -2920,6 +2920,7 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 				float wantSize = 1024.0f, wantX = 0.0f, wantY = 0.0f;
 				bool hasScale = false, hasGround = false;
 				float groundVal = 0.0f;
+				int tileXv = -1, tileYv = -1; // tilex= / tiley= : tuile de 8 texels de la fenetre Mode 7
 				std::vector<std::string> excl, fitPat;
 				for(size_t t = 1; t < tokens.size(); t++) {
 					std::string tok = StringUtilities::Trim(tokens[t]);
@@ -2929,6 +2930,8 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 					try {
 						if(k == "x") md->X = std::stof(v);
 						else if(k == "y") md->Y = std::stof(v);
+						else if(k == "tilex") tileXv = std::stoi(v);
+						else if(k == "tiley") tileYv = std::stoi(v);
 						else if(k == "size" || k == "taille") wantSize = std::stof(v);
 						else if(k == "sizex") wantX = std::stof(v);
 						else if(k == "sizey") wantY = std::stof(v);
@@ -2961,6 +2964,9 @@ bool SnesHdPackLoader::LoadHdPack(const std::string& definitionFile, std::shared
 						else MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : option inconnue : " + k);
 					} catch(...) { MessageManager::Log("[SnesHDPack] Line " + lineLocation + " - <m7world> : valeur invalide : " + tok); }
 				}
+				// tilex= / tiley= : centre de la tuile (x = 8*tilex + 4, y = 8*tiley + 4, en texels de la fenetre) ; remplace x= / y=
+				if(tileXv >= 0) md->X = tileXv * 8.0f + 4.0f;
+				if(tileYv >= 0) md->Y = tileYv * 8.0f + 4.0f;
 				std::shared_ptr<SnesHdModelMesh> src;
 				auto itMesh = loadedModels.find(md->File);
 				if(itMesh != loadedModels.end()) src = itMesh->second;

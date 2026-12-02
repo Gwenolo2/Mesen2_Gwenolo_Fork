@@ -82,8 +82,8 @@ void OggMixer::SetSampleRate(int sampleRate)
 	if(_bgm) {
 		_bgm->SetSampleRate(sampleRate);
 	}
-	for(shared_ptr<OggReader> &sfx : _sfx) {
-		sfx->SetSampleRate(sampleRate);
+	for(SfxInstance& sfx : _sfx) {
+		sfx.Reader->SetSampleRate(sampleRate);
 	}
 }
 
@@ -93,7 +93,7 @@ bool OggMixer::Play(string filename, bool isSfx, uint32_t startOffset, uint32_t 
 	bool loop = !isSfx && (_options & (int)OggPlaybackOptions::Loop) != 0;
 	if(reader->Init(filename, loop, _sampleRate, startOffset, loopPosition)) {
 		if(isSfx) {
-			_sfx.push_back(reader);
+			_sfx.push_back({ reader, 0 });
 		} else {
 			_bgm = reader;
 		}
@@ -108,13 +108,58 @@ bool OggMixer::Play(shared_ptr<vector<uint8_t>> audioData, bool isSfx, uint32_t 
 	bool loop = !isSfx && (_options & (int)OggPlaybackOptions::Loop) != 0;
 	if(reader->Init(audioData, loop, _sampleRate, startOffset, loopPosition)) {
 		if(isSfx) {
-			_sfx.push_back(reader);
+			_sfx.push_back({ reader, 0 });
 		} else {
 			_bgm = reader;
 		}
 		return true;
 	}
 	return false;
+}
+
+bool OggMixer::PlaySfxTagged(string filename, int tag, bool loop)
+{
+	shared_ptr<OggReader> reader(new OggReader());
+	if(reader->Init(filename, loop, _sampleRate, 0, 0)) {
+		_sfx.push_back({ reader, tag });
+		return true;
+	}
+	return false;
+}
+
+bool OggMixer::PlaySfxTagged(shared_ptr<vector<uint8_t>> audioData, int tag, bool loop)
+{
+	shared_ptr<OggReader> reader(new OggReader());
+	if(reader->Init(audioData, loop, _sampleRate, 0, 0)) {
+		_sfx.push_back({ reader, tag });
+		return true;
+	}
+	return false;
+}
+
+int OggMixer::CountSfxTagged(int tag)
+{
+	int count = 0;
+	for(const SfxInstance& sfx : _sfx) {
+		if(sfx.Tag == tag && !sfx.Reader->IsPlaybackOver()) {
+			count++;
+		}
+	}
+	return count;
+}
+
+void OggMixer::StopSfxTagged(int tag)
+{
+	_sfx.erase(std::remove_if(_sfx.begin(), _sfx.end(), [tag](const SfxInstance& sfx) { return sfx.Tag == tag; }), _sfx.end());
+}
+
+void OggMixer::SetSfxTaggedLoop(int tag, bool loop)
+{
+	for(SfxInstance& sfx : _sfx) {
+		if(sfx.Tag == tag) {
+			sfx.Reader->SetLoopFlag(loop);
+		}
+	}
 }
 
 int OggMixer::GetBgmOffset()
@@ -135,9 +180,9 @@ void OggMixer::MixAudio(int16_t* out, uint32_t sampleCount, uint32_t sampleRate)
 			_bgm.reset();
 		}
 	}
-	for(shared_ptr<OggReader>& sfx : _sfx) {
-		sfx->SetSampleRate(sampleRate);
-		sfx->ApplySamples(out, sampleCount, _sfxVolume);
+	for(SfxInstance& sfx : _sfx) {
+		sfx.Reader->SetSampleRate(sampleRate);
+		sfx.Reader->ApplySamples(out, sampleCount, _sfxVolume);
 	}
-	_sfx.erase(std::remove_if(_sfx.begin(), _sfx.end(), [](const shared_ptr<OggReader>& o) { return o->IsPlaybackOver(); }), _sfx.end());
+	_sfx.erase(std::remove_if(_sfx.begin(), _sfx.end(), [](const SfxInstance& sfx) { return sfx.Reader->IsPlaybackOver(); }), _sfx.end());
 }

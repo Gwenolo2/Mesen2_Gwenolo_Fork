@@ -1911,6 +1911,138 @@
         }
       ],
       "notes": "Déclare une valeur possible de la variable $nom ; la dernière règle vraie gagne à chaque image. Sert avec <background>$nom (doc 57)."
+    },
+    {
+      "name": "<video>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "[cond]<video>fichier,mode,skip,once,mute,loop,X,Y,Z,alpha,stretch",
+      "params": [
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 1,
+          "type": "MPEG-1 (.mpg), chemin relatif au pack",
+          "required": true
+        },
+        {
+          "name": "mode",
+          "src": "code",
+          "pos": 2,
+          "values": [
+            "play",
+            "pause"
+          ]
+        },
+        {
+          "name": "skip",
+          "src": "code",
+          "pos": 3,
+          "type": "a, b, start, combinables avec |, ou all, none"
+        },
+        {
+          "name": "once",
+          "src": "code",
+          "pos": 4,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "mute",
+          "src": "code",
+          "pos": 5,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "loop",
+          "src": "code",
+          "pos": 6,
+          "type": "0 (arrêt), -1 ou Y (reprise au début), N (reprise à la frame N)"
+        },
+        {
+          "name": "X",
+          "src": "code",
+          "pos": 7,
+          "type": "entier, pixels HD"
+        },
+        {
+          "name": "Y",
+          "src": "code",
+          "pos": 8,
+          "type": "entier, pixels HD"
+        },
+        {
+          "name": "Z",
+          "src": "code",
+          "pos": 9,
+          "type": "0 à 255, défaut 99"
+        },
+        {
+          "name": "alpha",
+          "src": "code",
+          "pos": 10,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "stretch",
+          "src": "code",
+          "pos": 11,
+          "values": [
+            "Y",
+            "N"
+          ]
+        }
+      ],
+      "notes": "Vidéo MPEG-1 (doc 64). mode=pause fige le jeu pendant la vidéo (doc 65). skip : boutons qui passent la vidéo. once=Y : une seule fois. Z : même échelle que les <background> GB (spriteZ défaut 20)."
+    },
+    {
+      "name": "<sfx>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<sfx>album,piste,fichier.ogg",
+      "params": [
+        {
+          "name": "album",
+          "src": "code",
+          "pos": 1,
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "piste",
+          "src": "code",
+          "pos": 2,
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 3,
+          "type": "chemin",
+          "required": true
+        }
+      ],
+      "notes": "Effet OGG Game Boy : album, piste, fichier.ogg (doc 30j)."
+    },
+    {
+      "name": "<play_conditional_sfx>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "[cond]<play_conditional_sfx>...",
+      "params": [],
+      "notes": "Effet OGG conditionnel Game Boy (doc 30j) : mêmes options que le NES (multi, autostop, loop, gap, max)."
     }
   ],
   "conditionTypes": [
@@ -2169,6 +2301,7 @@
       "<Ignore2DOverlays>",
       "<Sprite2Obj>",
       "<Tile2Obj>",
+      "<play_conditional_sfx>",
       "<spriteZ>",
       "<watchMemoryAddress>"
     ]

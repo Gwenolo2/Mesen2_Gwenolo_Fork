@@ -82,6 +82,16 @@ static int ToInt(const std::string& s, int def)
 	return (int)strtol(s.c_str(), nullptr, 10);
 }
 
+// Entier lu dans une option de balise ; valeur par defaut si absent ou invalide
+static int ParseIntOr(const std::string& s, int def)
+{
+	try {
+		return std::stoi(s);
+	} catch(...) {
+		return def;
+	}
+}
+
 static bool ToBool(const std::string& s, bool def)
 {
 	if(s.empty()) {
@@ -385,6 +395,51 @@ namespace {
 	}
 }
 
+// Parametres optionnels de <play_conditional_sfx> : cle=valeur. Renvoie false si la valeur est invalide.
+static bool ParseConditionalSfxOption(const std::string& option, GbHdConditionalSfx& rule)
+{
+	size_t equal = option.find('=');
+	if(equal == std::string::npos) {
+		return false;
+	}
+	std::string key = Lower(Trim(option.substr(0, equal)));
+	std::string value = Lower(Trim(option.substr(equal + 1)));
+
+	if(key == "multi" || key == "autostop" || key == "loop") {
+		bool flag = false;
+		if(value == "y" || value == "1" || value == "true") {
+			flag = true;
+		} else if(value != "n" && value != "0" && value != "false") {
+			return false;
+		}
+		if(key == "multi") {
+			rule.Multi = flag;
+		} else if(key == "autostop") {
+			rule.AutoStop = flag;
+		} else {
+			rule.Loop = flag;
+		}
+		return true;
+	}
+	if(key == "gap") {
+		int number = ToInt(value, -1);
+		if(number < 0) {
+			return false;
+		}
+		rule.Gap = number;
+		return true;
+	}
+	if(key == "max") {
+		int number = ToInt(value, 0);
+		if(number < 1) {
+			return false;
+		}
+		rule.Max = number;
+		return true;
+	}
+	return false;
+}
+
 bool GbHdPackLoader::Load(const std::string& packFolder, GbHdPackData& outData)
 {
 	outData = GbHdPackData();
@@ -490,6 +545,28 @@ bool GbHdPackLoader::Load(const std::string& packFolder, GbHdPackData& outData)
 						t.LoopPosition = (uint32_t)strtoul(f[3].c_str(), nullptr, 10);
 					}
 					outData.BgmFiles[album * 256 + track] = t;
+				}
+			}
+		} else if(Lower(line.substr(0, 5)) == "<sfx>") {
+			// <sfx>album,piste,fichier.ogg
+			std::vector<std::string> f = SplitTrim(line.substr(5), ',');
+			int album = f.size() >= 1 ? (int)strtol(f[0].c_str(), nullptr, 10) : -1;
+			int track = f.size() >= 2 ? (int)strtol(f[1].c_str(), nullptr, 10) : -1;
+			if(f.size() < 3 || album < 0 || album > 255 || track < 0 || track > 255 || f[2].empty()) {
+				MessageManager::Log("[HD-GB-LOAD] <sfx> invalide (album,piste,fichier.ogg) : " + line);
+				ignoredLines++;
+			} else {
+				std::string rel = f[2];
+				for(char& ch : rel) {
+					if(ch == '\\') ch = '/';
+				}
+				std::string full = FolderUtilities::CombinePath(packFolder, rel);
+				std::ifstream probeOgg(full, std::ios::binary);
+				if(!probeOgg.good()) {
+					MessageManager::Log("[HD-GB-LOAD] <sfx> : fichier OGG introuvable : " + rel);
+					ignoredLines++;
+				} else {
+					outData.SfxFiles[album * 256 + track] = full;
 				}
 			}
 		} else if(line.compare(0, 5, "<img>") == 0) {
@@ -679,6 +756,38 @@ bool GbHdPackLoader::Load(const std::string& packFolder, GbHdPackData& outData)
 				size_t tagLen = 0;
 				if(low.compare(0, 22, "<play_conditional_bgm>") == 0) tagLen = 22;
 				else if(low.compare(0, 20, "<playconditionalbgm>") == 0) tagLen = 20;
+				if(low.compare(0, 22, "<play_conditional_sfx>") == 0 || low.compare(0, 20, "<playconditionalsfx>") == 0) {
+					// [termes]<play_conditional_sfx>album,piste[,option=valeur...]
+					size_t tagEnd = low.compare(0, 22, "<play_conditional_sfx>") == 0 ? 22 : 20;
+					std::vector<std::string> f = SplitTrim(line.substr(tagEnd), ',');
+					int album = f.size() >= 1 ? (int)strtol(f[0].c_str(), nullptr, 10) : -1;
+					int track = f.size() >= 2 ? (int)strtol(f[1].c_str(), nullptr, 10) : -1;
+					if(album < 0 || album > 255 || track < 0 || track > 255) {
+						MessageManager::Log("[HD-GB-LOAD] <play_conditional_sfx> invalide (album,piste[,options]) : " + line);
+						ignoredLines++;
+					} else if(outData.ConditionalSfxs.size() >= 64) {
+						MessageManager::Log("[HD-GB-LOAD] <play_conditional_sfx> : 64 regles au maximum, ligne ignoree : " + line);
+						ignoredLines++;
+					} else {
+						GbHdConditionalSfx rule;
+						rule.SfxId = album * 256 + track;
+						rule.Terms = terms;
+						for(size_t i = 2; i < f.size(); i++) {
+							if(!f[i].empty() && !ParseConditionalSfxOption(f[i], rule)) {
+								MessageManager::Log("[HD-GB-LOAD] <play_conditional_sfx> : option invalide : " + f[i]);
+								ignoredLines++;
+							}
+						}
+						if(rule.AutoStop && rule.Multi) {
+							MessageManager::Log("[HD-GB-LOAD] <play_conditional_sfx> : autostop ignore quand multi=Y : " + line);
+						}
+						outData.ConditionalSfxs.push_back(rule);
+						if(!outData.SfxCondMask) {
+							outData.SfxCondMask = std::make_shared<std::atomic<uint64_t>>(0);
+						}
+					}
+					continue;
+				}
 				if(tagLen > 0) {
 					// [termes]<play_conditional_bgm>album,piste[,boucle] (boucle = 0 : une seule fois)
 					std::vector<std::string> f = SplitTrim(line.substr(tagLen), ',');
@@ -820,6 +929,71 @@ bool GbHdPackLoader::Load(const std::string& packFolder, GbHdPackData& outData)
 				rule.Terms = terms;
 				rule.ValueIndex = vidx;
 				var->Rules.push_back(rule);
+				continue;
+			}
+			if(Lower(line.substr(0, 7)) == "<video>") {
+				// <video>fichier,mode,skip,once,mute,loop,X,Y,Z,alpha,stretch (doc 64) : memes options que NES / SNES
+				std::vector<std::string> f = SplitTrim(line.substr(7), ',');
+				const std::string rel = f.empty() ? std::string() : f[0];
+				const std::string full = rel.empty() ? std::string() : FolderUtilities::CombinePath(packFolder, rel);
+				std::ifstream probe(full, std::ios::binary);
+				if(rel.empty() || !probe.good()) {
+					MessageManager::Log("[HD-GB-LOAD] <video> : fichier introuvable : " + rel);
+					ignoredLines++;
+					continue;
+				}
+				GbHdVideo vid;
+				vid.Path = full;
+				vid.Terms = terms;
+				// Precharge en memoire si <= 512 Mo ; sinon lecture depuis le disque
+				probe.seekg(0, std::ios::end);
+				const std::streamoff fileSize = probe.tellg();
+				if(fileSize > 0 && fileSize <= (std::streamoff)512 * 1024 * 1024) {
+					probe.seekg(0, std::ios::beg);
+					auto data = std::make_shared<std::vector<uint8_t>>((size_t)fileSize);
+					probe.read(reinterpret_cast<char*>(data->data()), fileSize);
+					if(probe.gcount() == fileSize) {
+						vid.FileData = data;
+					}
+				}
+				probe.close();
+				if(f.size() > 1) vid.PauseEmu = Lower(f[1]) == "pause";
+				// skip : boutons qui passent la video, separes par | + / ou espace (a|b|start, all, none)
+				if(f.size() > 2) {
+					std::string sk = Lower(f[2]);
+					for(char& ch : sk) {
+						if(ch == '+' || ch == '/' || ch == ' ') ch = '|';
+					}
+					for(const std::string& b : SplitTrim(sk, '|')) {
+						if(b == "a") vid.SkipMask |= 1;
+						else if(b == "b") vid.SkipMask |= 2;
+						else if(b == "start") vid.SkipMask |= 4;
+						else if(b == "all" || b == "any") vid.SkipMask |= 7;
+						else if(!b.empty() && b != "none") MessageManager::Log("[HD-GB-LOAD] <video> : bouton de saut inconnu : " + b + " (a, b, start, all, none)");
+					}
+				}
+				if(f.size() > 3) vid.PlayOnlyOnce = ToBool(f[3], false);
+				if(f.size() > 4) vid.MuteAudio = ToBool(f[4], false);
+				if(f.size() > 5) {
+					const std::string loop = Lower(f[5]);
+					if(loop == "false" || loop == "0" || loop == "no" || loop == "n") {
+						vid.LoopTargetFrame = 0;
+					} else if(loop == "true" || loop == "yes" || loop == "y") {
+						vid.LoopTargetFrame = -1;
+					} else {
+						vid.LoopTargetFrame = ParseIntOr(loop, -1);
+					}
+				}
+				if(f.size() > 6) vid.X = ParseIntOr(f[6], 0);
+				if(f.size() > 7) vid.Y = ParseIntOr(f[7], 0);
+				if(f.size() > 8) vid.Z = std::clamp(ParseIntOr(f[8], 99), 0, 255);
+				if(f.size() > 9) {
+					const std::string a = Lower(f[9]);
+					vid.AlphaEnable = !(a == "false" || a == "0" || a == "no" || a == "n");
+				}
+				if(f.size() > 10) vid.Stretch = ToBool(f[10], false);
+				outData.Videos.push_back(vid);
+				MessageManager::Log("[HD-GB-LOAD] <video> : " + rel + (vid.FileData ? " (en memoire)" : " (disque)") + ", Z " + std::to_string(vid.Z) + (vid.Stretch ? ", etire" : "") + (vid.PauseEmu ? ", pause" : ", mode play") + (vid.SkipMask ? ", saut " + std::string((vid.SkipMask & 1) ? "A " : "") + ((vid.SkipMask & 2) ? "B " : "") + ((vid.SkipMask & 4) ? "Start" : "") : ""));
 				continue;
 			}
 			if(line.compare(0, 12, "<background>") == 0) {
@@ -999,6 +1173,11 @@ bool GbHdPackLoader::Load(const std::string& packFolder, GbHdPackData& outData)
 	MessageManager::Log("[HD-GB-LOAD] Pack : " + packFolder);
 	MessageManager::Log("[HD-GB-LOAD] scale " + std::to_string(outData.Scale) + ", " + std::to_string(outData.Images.size()) + " images, " + std::to_string(outData.Tiles.size()) + " tiles, " + std::to_string(duplicates) + " doublons, " + std::to_string(ignoredLines) + " lignes ignorees, " + std::to_string(missingImages) + " images absentes");
 	MessageManager::Log("[HD-GB-LOAD] conditions " + std::to_string(outData.Conditions.size()) + ", tiles conditionnelles " + std::to_string(conditionalTiles) + ", adresses surveillees " + std::to_string(outData.WatchedAddresses.size()) + ", types non pris en charge " + std::to_string(unsupportedConditions) + ", lignes conditionnelles inconnues " + std::to_string(unknownConditionLines));
-	MessageManager::Log("[HD-GB-LOAD] fonds " + std::to_string(outData.Backgrounds.size()) + ", spriteZ " + std::to_string(outData.SpriteZ) + ", effets 2DOverlay " + std::to_string(outData.Overlays.size()) + ", halos 2DSpriteLight " + std::to_string(outData.SpriteLights.size()) + ", regles muteAudio " + std::to_string(outData.AudioMutes.size()) + ", pistes bgm " + std::to_string(outData.BgmFiles.size()) + ", regles play_conditional_bgm " + std::to_string(outData.ConditionalBgms.size()));
+	MessageManager::Log("[HD-GB-LOAD] fonds " + std::to_string(outData.Backgrounds.size()) + ", spriteZ " + std::to_string(outData.SpriteZ) + ", effets 2DOverlay " + std::to_string(outData.Overlays.size()) + ", halos 2DSpriteLight " + std::to_string(outData.SpriteLights.size()) + ", regles muteAudio " + std::to_string(outData.AudioMutes.size()) + ", pistes bgm " + std::to_string(outData.BgmFiles.size()) + ", regles play_conditional_bgm " + std::to_string(outData.ConditionalBgms.size()) + ", pistes sfx " + std::to_string(outData.SfxFiles.size()) + ", regles play_conditional_sfx " + std::to_string(outData.ConditionalSfxs.size()));
+	for(const GbHdConditionalSfx& rule : outData.ConditionalSfxs) {
+		if(outData.SfxFiles.find(rule.SfxId) == outData.SfxFiles.end()) {
+			MessageManager::Log("[HD-GB-LOAD] <play_conditional_sfx> : aucun <sfx> pour la piste " + std::to_string(rule.SfxId) + " (la regle ne jouera pas)");
+		}
+	}
 	return true;
 }

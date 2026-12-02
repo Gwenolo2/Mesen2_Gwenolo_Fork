@@ -6,6 +6,8 @@
 struct HdPackData;
 class Emulator;
 class OggMixer;
+struct HdPackCondition;
+struct PlayAdditionalSfxAction;
 
 class HdAudioDevice : public INesMemoryHandler, public ISerializable
 {
@@ -48,7 +50,12 @@ public:
 	int _currentAdditionalSfx = -1;
 
 	int  PlayAdditionalBgmTrack_IfNeeded();
-	int  PlayAdditionalSfx_IfNeeded();
+	void PlayAdditionalSfx_IfNeeded();
+	bool StartSfxRuleInstance(const PlayAdditionalSfxAction& action, int tag);
+	bool AllConditionsMet(const vector<HdPackCondition*>& conditions);
+	void ResetSfxRules();
+	struct SfxRuleState { bool Active = false; int FalseFrames = 0; };
+	vector<SfxRuleState> _sfxRuleStates;
 	//bool PlayAdditionalSfx(uint8_t sfxNumber);
 	
 

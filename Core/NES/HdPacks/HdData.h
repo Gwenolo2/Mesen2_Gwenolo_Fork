@@ -631,6 +631,11 @@ struct PlayAdditionalSfxAction
 	vector<HdPackCondition*> Conditions;
 	int SfxId;
 	//string filename;
+	bool Multi = true;     // multi=Y : chaque front lance une instance en parallele (limite Max)
+	bool AutoStop = false; // autostop=Y : arret des instances a la chute de la condition (ignore si Multi)
+	bool Loop = false;     // loop=Y : boucle tant que la condition est vraie
+	int Gap = 0;           // gap=N : frames fausses toleres avant de considerer la condition tombee
+	int Max = 3;           // max=N : instances simultanees maximum pour la regle
 };
 /*-----------------------------------------------------------*/
 

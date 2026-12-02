@@ -468,7 +468,7 @@ LoadRomResult Gameboy::LoadRom(VirtualFile& romFile)
 			}
 			// Musique OGG du pack : un OggMixer enregistre aupres du mixer de l'emulateur (comme NES)
 			_hdAudio.reset();
-			if(!_hdPackData.ConditionalBgms.empty()) {
+			if(!_hdPackData.ConditionalBgms.empty() || !_hdPackData.ConditionalSfxs.empty()) {
 				_hdAudio.reset(new GbHdAudio(_emu, &_hdPackData));
 			}
 			if(_emu->GetVideoDecoder()) {

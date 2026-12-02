@@ -21,9 +21,20 @@ Référence : docs projet **30** (structure, décisions D1–D29), **30b–30j**
 - `[termes]<2DSpriteLight>HASH[,palette|*][,radius=][,color=][,intensity=][,flicker=][,speed=][,mode=light|add|shadow][,dx=][,dy=]`.
 - `[termes]<DayNight>fichier.json` (mode normal : `zindex` à l'échelle GB ; en diorama : teinte de la scène).
 - Son : `<bgm>album,piste,fichier.ogg[,boucle]`, `[termes]<play_conditional_bgm>album,piste[,boucle]`, `[termes]<muteAudio>Square1,Square2,Wave,Noise|*`.
+- Effets OGG (doc 30j, même logique que le NES) : `<sfx>album,piste,fichier.ogg` puis `[termes]<play_conditional_sfx>album,piste[,multi=Y|N][,autostop=Y|N][,loop=Y|N][,gap=N][,max=N]` (défauts : multi=Y, autostop=N, loop=N, gap=0, max=3 ; 64 règles au plus).
+  - Super Mario Land : registres « effet en cours » `DFE1`, `DFF1`, `DFF9` (les registres de requête `DFE0`, `DFF0`, `DFF8` sont remis à zéro dans la même image). Valeurs de `memoryCheckConstant` en **hexadécimal** (`0A`, pas `10`).
 
 ## Diorama (doc 56) – fiche 06
 `<Diorama>`, `[cond]<DioramaView>topDown`, `<DioramaCamera…>`, `<DioramaPad>`, `<DioramaLight>` (sans `tile=`), `<DioramaSkybox>`, `<DioramaFog>`, `<DioramaClouds>`, `<DioramaMist>`, `<3DParticles>`, `<DioramaObject>` (sans `anchor=`, avec `repeat=` et `scrollx=`), `<DayNight>`, `<DioramaDepth>…{ }` (groupes, `name=`), `<DioramaShadow>` (bloc ou `tile=HASH_GB`), `<DioramaExtend>` (23/11) : **même syntaxe que le NES** ; propre au GB : `<DioramaWindow>fixed|scene` (HUD de la fenêtre à plat ou dans la scène). Non pris en charge : `<DioramaDepth>rect=`, `<background>dio=`, `<Sprite2Obj>`, `<Tile2Obj>`, `<DioramaOffCamera>`, `<DioramaNormal>`. **État : compile, non testé (21/11/2026).**
+
+## Vidéo (`<video>`, docs 64 et 65)
+- `[termes]<video>fichier,mode,skip,once,mute,loop,X,Y,Z,alpha,stretch` ; fichier MPEG-1 relatif au pack.
+- `mode` : `play` (défaut, le jeu continue) ou `pause` (jeu figé pendant la vidéo, reprise à la fin). Sans `pause` écrit dans la ligne, le jeu ne se met pas en pause.
+- `skip` : `a`, `b`, `start`, combinables avec `|` ; `all` ; `none`. Saut armé seulement après un relâchement des boutons depuis le début de la vidéo.
+- `once=Y` : une fois jusqu'au rechargement de la ROM ; `once=N` : rejouée au prochain passage à vrai (écrit, à tester).
+- `loop` : `0` arrêt, `-1` ou `Y` reprise au début, `N` reprise à la frame N. `X`, `Y` en pixels HD. `Z` défaut 99 (0 à 255). `alpha=Y` : le noir pur est transparent. `stretch=Y` : plein écran.
+- Échelle Z (`spriteZ` défaut 20) : Z < 10 derrière les tiles ; 10 à 19 entre tiles et sprites (ex. fond : Z 15) ; Z ≥ 20 devant les sprites.
+- Journal : `[HD-GB-LOAD] <video> : …` (mode, skip, Z, étirement).
 
 ## Conditions
 - `<condition>nom,memoryCheckConstant,adresse,op,valeur[,masque]` (CPU seulement), `frameRange`, `tileAtPosition`, `spriteAtPosition`, `tileNearby`, `spriteNearby` ; termes `hmirror`, `vmirror`.

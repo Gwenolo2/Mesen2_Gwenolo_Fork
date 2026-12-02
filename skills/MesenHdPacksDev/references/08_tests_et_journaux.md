@@ -8,7 +8,7 @@
 | `[HD-WORLDOBJ]` | NES | placement d'un objet du monde (`debug=on`) |
 | `[HD-GPU-CORE]` | commun | compilation des shaders, diagnostics GPU |
 | `[HD-MEM]` | NES | valeurs RAM lues |
-| `[HD-GB-LOAD]`, `[HD-GB-FLT]`, `[HD-GB-PIX]`, `[HD-GB-DIORAMA]` | GB | chargement (tiles, conditions, fonds, effets), filtre (300 images), diorama |
+| `[HD-GB-LOAD]`, `[HD-GB-FLT]`, `[HD-GB-PIX]`, `[HD-GB-DIORAMA]` | GB | chargement (tiles, conditions, fonds, effets, `<video>`, `<sfx>`), filtre (300 images), diorama |
 | journal du chargeur SNES | SNES | voir `SnesHdPackLoader.cpp` |
 
 ## Plan de test d'un ajout
@@ -28,6 +28,9 @@
 - Diorama : sans ambiante déclarée, pas de relief visible ; ombres sans lumière active ; skybox cachée par un sol trop étendu (`floormargin=`).
 - JSON : clé mal orthographiée = valeur par défaut, sans message.
 - Changement de pack : relancer la ROM (rechargement du pack).
+- `<video>` sur Game Boy sans `pause` dans la ligne : le jeu ne se met pas en pause (piège du 02/12).
+- Effets sonores conditionnels : lire les registres « effet en cours » (ex. `DFE1`), pas les registres de requête remis à zéro dans la même image (doc 30j).
+- Vidéo qui ne se rejoue pas : vérifier `once=N` (avec `once=Y`, la vidéo ne joue qu'une fois jusqu'au rechargement de la ROM). Le rejeu avec `once=N` est écrit mais pas encore validé en jeu (doc 65, test 6).
 
 ## Côté code du fork (si une correction est nécessaire)
 Règles du `CLAUDE.md` du dépôt : `git status`, sauvegarde `_backup_claude/<date>/`, fins de ligne conservées, contrôle `g++ -std=c++17 -fsyntax-only -ICore -I. <fichier.cpp>` possible dans la VM, compilation et commit par Gwen dans Visual Studio, docs mises à jour (`docs/claude/03`, `05`, doc projet concerné).

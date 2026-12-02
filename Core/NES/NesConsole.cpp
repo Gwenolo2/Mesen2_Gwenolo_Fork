@@ -313,7 +313,7 @@ void NesConsole::RunFrame()
 		if(_hdAudioDevice->_frameMemoryRead != actualFrame) {
 			_hdAudioDevice->_frameMemoryRead = actualFrame;
 			_hdAudioDevice->PlayAdditionalBgmTrack_IfNeeded();
-			//_hdAudioDevice->PlayAdditionalSfx_IfNeeded();
+			_hdAudioDevice->PlayAdditionalSfx_IfNeeded();
 		}
 
 	}

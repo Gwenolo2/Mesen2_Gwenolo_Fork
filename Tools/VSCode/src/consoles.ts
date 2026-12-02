@@ -37,6 +37,10 @@ const FILE_FIELD_SNES: Record<string, number> = {
     'm7model': 0,
     'patch': 0,
     'setvariable': 1,
+    'tile2obj': 0,
+    'sprite2obj': 0,
+    'dioramaobject': 0,
+    'daynight': 0,
 };
 
 /** Source : claude/19_Tags_HdPack_NES.md et HdPackLoader.cpp. */
@@ -110,6 +114,8 @@ const FILE_FIELD_GB: Record<string, number> = {
     'dioramaobject': 0,
     'daynight': 0,
     'setvariable': 1,
+    'video': 0,
+    'sfx': 2,
 };
 
 export const GB_PROFILE: ConsoleProfile = {

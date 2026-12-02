@@ -70,17 +70,38 @@
       "<disableColorMathWindow>"
     ],
     "caseInsensitive": [
+      "<2DReflect>",
+      "<2dspritelight>",
+      "<3DParticles>",
+      "<DayNight>",
+      "<Diorama>",
+      "<DioramaCamera>",
+      "<DioramaCameraDefault>",
+      "<DioramaCameraKeys>",
+      "<DioramaClouds>",
+      "<DioramaDepth>",
+      "<DioramaExtend>",
+      "<DioramaFog>",
+      "<DioramaLayer>",
+      "<DioramaLight>",
+      "<DioramaMist>",
+      "<DioramaObject>",
+      "<DioramaPad>",
+      "<DioramaShadow>",
+      "<DioramaSkybox>",
+      "<DioramaSprites>",
+      "<DioramaView>",
+      "<Sprite2Obj>",
+      "<Tile2Obj>",
       "<frontof3d>",
       "<ignore2doverlays>",
-      "<spritelight>",
-      "<2dspritelight>",
-      "<noliquidreflect>",
-      "<noliquidrefelct> (faute acceptée)",
-      "<nolightfxonsprite>",
       "<m7effect>",
       "<m7liquidbackground>",
       "<m7material>",
-      "<2DReflect>"
+      "<nolightfxonsprite>",
+      "<noliquidrefelct> (faute acceptée)",
+      "<noliquidreflect>",
+      "<spritelight>"
     ],
     "note": "Une balise écrite avec une casse non prévue est ignorée sans message. Le plugin doit signaler la casse si la balise n'est reconnue qu'en minuscules ou en majuscules différentes."
   },
@@ -642,9 +663,21 @@
             "0"
           ],
           "src": "code"
+        },
+        {
+          "name": "wide",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, 0 à 1024"
+        },
+        {
+          "name": "tall",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, 0 à 1024"
         }
       ],
-      "notes": "Champs 2 à 4 lus avant les autres (ordre du code). Le scroll est multiplié par le ratio."
+      "notes": "Champs 2 à 4 lus avant les autres (ordre du code). Le scroll est multiplié par le ratio. wide= / tall= : fond prolongé (doc 59 § 3.3 septies), L0 seulement."
     },
     {
       "name": "<setLayersOrder>",
@@ -3550,9 +3583,32 @@
           "kv": true,
           "type": "path",
           "src": "code"
+        },
+        {
+          "name": "ref",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "refx",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        },
+        {
+          "name": "refy",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        },
+        {
+          "name": "stretch",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
         }
       ],
-      "notes": "Lignes 2333-2433. Paramètres positionnels non relus : syntaxe détaillée en doc 10."
+      "notes": "Lignes 2333-2433. Paramètres positionnels non relus : syntaxe détaillée en doc 10. Diorama : ref=, refx=, refy=, stretch= (doc 59 § 3.3 quinquies)."
     },
     {
       "name": "<SpriteLight>",
@@ -3586,6 +3642,1657 @@
         }
       ],
       "notes": "Déclare une valeur possible de la variable $nom ; la dernière règle vraie gagne à chaque image. Sert avec <background>$nom (doc 57). Lu par le loader SNES (fork)."
+    },
+    {
+      "name": "<Diorama>",
+      "status": "implemented",
+      "block": false,
+      "conditions": false,
+      "syntax": "<Diorama>plainTiles,z0=,z1=,z2=,z3=,ref=bg1[,refx=,refy=,pitch=,yaw=]",
+      "params": [
+        {
+          "name": "mode",
+          "src": "code",
+          "pos": 1,
+          "values": [
+            "plainTiles"
+          ],
+          "required": true
+        },
+        {
+          "name": "z0",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "z1",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "z2",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "z3",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "ref",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "bg1",
+            "bg2",
+            "bg3",
+            "bg4"
+          ]
+        },
+        {
+          "name": "refx",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM $var"
+        },
+        {
+          "name": "refy",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM $var"
+        },
+        {
+          "name": "pitch",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "yaw",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "debuglayers",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "debugpixel",
+          "src": "code",
+          "kv": true,
+          "type": "X:Y|X:Y"
+        },
+        {
+          "name": "async",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Active le diorama SNES (doc 59). ref= : BG servant de repère du monde ; refx=/refy= : valeur RAM qui remplace ref= sur l'axe. debuglayers=on : couches teintées et journal. async=on : relecture GPU décalée d'une image."
+    },
+    {
+      "name": "<DioramaView>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "[cond]<DioramaView>topDown[,pitch=,zoom=,time=,floormargin=,h0=,h1=,h2=,h3=,levelocclusion=]",
+      "params": [
+        {
+          "name": "mode",
+          "src": "code",
+          "pos": 1,
+          "values": [
+            "topDown"
+          ],
+          "required": true
+        },
+        {
+          "name": "pitch",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "zoom",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "time",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "floormargin",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "h0",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, -256 à 512"
+        },
+        {
+          "name": "h1",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, -256 à 512"
+        },
+        {
+          "name": "h2",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, -256 à 512"
+        },
+        {
+          "name": "h3",
+          "src": "code",
+          "kv": true,
+          "type": "pixels SNES, -256 à 512"
+        },
+        {
+          "name": "levelocclusion",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Vue de dessus (doc 59 § 3.3 et 3.3 octies). h0..h3 : hauteur des couches L0..L3 (niveaux, donjons). Dernière règle vraie gagne ; sans règle vraie : vue side."
+    },
+    {
+      "name": "<DioramaLayer>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "[cond]<DioramaLayer>bgN,layer=0..3|L0..L3|fixed|off[,prio=0|1]",
+      "params": [
+        {
+          "name": "bg",
+          "src": "code",
+          "pos": 1,
+          "values": [
+            "bg1",
+            "bg2",
+            "bg3",
+            "bg4"
+          ],
+          "required": true
+        },
+        {
+          "name": "layer",
+          "src": "code",
+          "pos": 2,
+          "values": [
+            "0",
+            "1",
+            "2",
+            "3",
+            "L0",
+            "L1",
+            "L2",
+            "L3",
+            "fixed",
+            "off"
+          ],
+          "required": true
+        },
+        {
+          "name": "prio",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "0",
+            "1"
+          ]
+        }
+      ],
+      "notes": "Affecte un BG à une couche (doc 59 § 2.1). fixed : à plat devant la scène (HUD). off : retiré de l'image. Défaut : BG1 → L2, BG2..BG4 → L1."
+    },
+    {
+      "name": "<DioramaSprites>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "[cond]<DioramaSprites>layer=0..3|fixed|off[,prio=0..3]  ou  tile=HASH[,palette=N|*],layer=…  ou  layer=…{ <tile>… }",
+      "params": [
+        {
+          "name": "layer",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "0",
+            "1",
+            "2",
+            "3",
+            "L0",
+            "L1",
+            "L2",
+            "L3",
+            "fixed",
+            "off"
+          ]
+        },
+        {
+          "name": "prio",
+          "src": "code",
+          "kv": true,
+          "type": "0 à 3, priorité OAM"
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hash SNES de la <tile> HD"
+        },
+        {
+          "name": "palette",
+          "src": "code",
+          "kv": true,
+          "type": "N ou *"
+        }
+      ],
+      "notes": "Envoie les sprites dans une couche (doc 59 § 2.2). Forme bloc { <tile>HASH } pour des sprites précis. tile= et prio= ne se combinent pas."
+    },
+    {
+      "name": "<DioramaDepth>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaDepth>name=…,z=…,t=…[,stand=on|off][,ramp=on|off]{ <tile>… }",
+      "params": [
+        {
+          "name": "name",
+          "src": "code",
+          "kv": true,
+          "type": "nom, 8 groupes au plus"
+        },
+        {
+          "name": "z",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "t",
+          "src": "code",
+          "kv": true,
+          "type": "0 à 3"
+        },
+        {
+          "name": "stand",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "ramp",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Groupe de profondeur en forme bloc (doc 59 § 3.3 bis et 3.3 octies). stand=on : silhouettes dressées en topDown. ramp=on : pente entre deux niveaux (murs, escaliers)."
+    },
+    {
+      "name": "<DioramaShadow>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaShadow>options{ ... }",
+      "params": [
+        {
+          "name": "opacity",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "soft",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        },
+        {
+          "name": "light",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "onto",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hex"
+        },
+        {
+          "name": "palette",
+          "src": "code",
+          "kv": true,
+          "type": "hex8|*"
+        }
+      ],
+      "notes": "Ombres (doc 59 § 3.3 ter). Forme bloc { <tile>… } ou ligne tile=HASH|*. onto= : défaut L2 ; dans Zelda 3, onto=0+1."
+    },
+    {
+      "name": "<DioramaLight>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaLight>type=ambient|point|sun,...",
+      "params": [
+        {
+          "name": "type",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "ambient",
+            "point",
+            "sun"
+          ]
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        },
+        {
+          "name": "intensity",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "radius",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hex"
+        },
+        {
+          "name": "palette",
+          "src": "code",
+          "kv": true,
+          "type": "hex8|*"
+        },
+        {
+          "name": "flicker",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "speed",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "offx",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "offy",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "glow",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "glowradius",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "x",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "y",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "z",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "dx",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "dy",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "dz",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hash(s) SNES séparés par |"
+        },
+        {
+          "name": "offx",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "offy",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "y",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        }
+      ],
+      "notes": "Lumière ambiante, ponctuelle, soleil. tile= : lumière attachée à un sprite (doc 59 § 3.3 quinquies)."
+    },
+    {
+      "name": "<DioramaObject>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaObject>fichier.obj,tex=..,lit=on|off,shadow=on|off,occlude=on|off,...",
+      "params": [
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 1,
+          "type": "chemin",
+          "required": true,
+          "desc": "modèle .obj"
+        },
+        {
+          "name": "tex",
+          "src": "code",
+          "kv": true,
+          "type": "chemin"
+        },
+        {
+          "name": "lit",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "shadow",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "occlude",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "scrollx",
+          "src": "code",
+          "kv": true,
+          "type": "expr"
+        },
+        {
+          "name": "scrolly",
+          "src": "code",
+          "kv": true,
+          "type": "expr"
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        },
+        {
+          "name": "x",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "y",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "z",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "refz",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "-4096 à 4096"
+        },
+        {
+          "name": "scale",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0-4096"
+        },
+        {
+          "name": "rotx",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "roty",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "rotz",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "spin",
+          "src": "code",
+          "kv": true,
+          "type": "float"
+        },
+        {
+          "name": "window",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0-4096"
+        },
+        {
+          "name": "x",
+          "src": "code",
+          "kv": true,
+          "type": "pixel SNES"
+        },
+        {
+          "name": "y",
+          "src": "code",
+          "kv": true,
+          "type": "pixel SNES"
+        },
+        {
+          "name": "z",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "scale",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "repeat",
+          "src": "code",
+          "kv": true,
+          "type": "x:pas:…"
+        },
+        {
+          "name": "spin",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "scrolly",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM $var"
+        },
+        {
+          "name": "window",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "refz",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "bright",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "castshadow",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "anchor",
+          "src": "code",
+          "kv": true,
+          "type": "bgN : zindex du background"
+        },
+        {
+          "name": "base",
+          "src": "code",
+          "kv": true,
+          "type": "auto|floor|gK|nombre"
+        },
+        {
+          "name": "debug",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Objets 3D (doc 59 § 3.3 quater). anchor=bgN (doc 59 § 3.3 sexies) : x/y en pixels SNES du PNG."
+    },
+    {
+      "name": "<DioramaCamera>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaCamera>nom,yaw=..,pitch=..,dist=..,zoom=..,time=..,key=..,default=on|off",
+      "params": [
+        {
+          "name": "nom",
+          "src": "code",
+          "pos": 1,
+          "required": true
+        },
+        {
+          "name": "yaw",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "-70 à 70"
+        },
+        {
+          "name": "pitch",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "-70 à 70"
+        },
+        {
+          "name": "dist",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "16 à 100000"
+        },
+        {
+          "name": "zoom",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0.1 à 4"
+        },
+        {
+          "name": "time",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0 à 1000"
+        },
+        {
+          "name": "key",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "default",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Caméra nommée (doc 49)."
+    },
+    {
+      "name": "<DioramaCameraDefault>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaCameraDefault>...",
+      "params": [],
+      "notes": "Caméra par défaut selon conditions (doc 49). Clés à compléter."
+    },
+    {
+      "name": "<DioramaCameraKeys>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaCameraKeys>next=..,prev=..,default=..",
+      "params": [
+        {
+          "name": "next",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "prev",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "default",
+          "src": "code",
+          "kv": true
+        }
+      ],
+      "notes": "Touches de changement de caméra (doc 49)."
+    },
+    {
+      "name": "<DioramaPad>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaPad>left=..,right=..,port=1-4,...",
+      "params": [
+        {
+          "name": "left",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "rot",
+            "rotation",
+            "zoom",
+            "off",
+            "none"
+          ]
+        },
+        {
+          "name": "right",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "rot",
+            "rotation",
+            "zoom",
+            "off",
+            "none"
+          ]
+        },
+        {
+          "name": "port",
+          "src": "code",
+          "kv": true,
+          "type": "int",
+          "range": "1-4"
+        },
+        {
+          "name": "yawmax",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0-70"
+        },
+        {
+          "name": "pitchmax",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0-70"
+        },
+        {
+          "name": "zoomrange",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "1-4"
+        },
+        {
+          "name": "dead",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0-0.9"
+        },
+        {
+          "name": "smooth",
+          "src": "code",
+          "kv": true,
+          "type": "float",
+          "range": "0.01-1"
+        },
+        {
+          "name": "invx",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "invy",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        }
+      ],
+      "notes": "Manette analogique : yaw, pitch, zoom (doc 48)."
+    },
+    {
+      "name": "<DioramaSkybox>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaSkybox>color,skytop=..,skybottom=.. | pano,... | cube,...",
+      "params": [
+        {
+          "name": "mode",
+          "src": "code",
+          "pos": 1,
+          "required": true,
+          "values": [
+            "color",
+            "pano",
+            "cube"
+          ]
+        },
+        {
+          "name": "skytop",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        },
+        {
+          "name": "skybottom",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        }
+      ],
+      "notes": "Ciel : couleur, panorama ou cubemap (doc 41). Clés des faces à compléter."
+    },
+    {
+      "name": "<DioramaExtend>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaExtend>side=top+bottom+left+right|all,layer=..,mode=stretch|clamp|repeat|mirror|wrap|color,size=..",
+      "params": [
+        {
+          "name": "side",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "top",
+            "bottom",
+            "left",
+            "right",
+            "all"
+          ]
+        },
+        {
+          "name": "layer",
+          "src": "code",
+          "kv": true,
+          "type": "int"
+        },
+        {
+          "name": "mode",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "stretch",
+            "clamp",
+            "repeat",
+            "mirror",
+            "wrap",
+            "color"
+          ]
+        },
+        {
+          "name": "size",
+          "src": "code",
+          "kv": true,
+          "type": "int"
+        },
+        {
+          "name": "band",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "edge",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "rows",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "cols",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "fog",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "fogdist",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "hex RRGGBB"
+        }
+      ],
+      "notes": "Complétion de l'écran (doc 40)."
+    },
+    {
+      "name": "<DioramaFog>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaFog>cle=valeur[,...]",
+      "params": [
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "RRGGBB"
+        },
+        {
+          "name": "end",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "start",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "groundheight",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "opacity",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "ref",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "bg1",
+            "bg2",
+            "bg3",
+            "bg4"
+          ]
+        },
+        {
+          "name": "refx",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        },
+        {
+          "name": "refy",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        }
+      ],
+      "notes": "Brouillard (doc 55 pour le lien avec le cycle jour / nuit). Clés relevées dans le loader ; forme exacte à confirmer."
+    },
+    {
+      "name": "<DioramaClouds>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaClouds>cle=valeur[,...]",
+      "params": [
+        {
+          "name": "anchor",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "RRGGBB"
+        },
+        {
+          "name": "coverage",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "direction",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "groundheight",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "opacity",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "seed",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "shadows",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "size",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "softness",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "speed",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "type",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "ref",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "bg1",
+            "bg2",
+            "bg3",
+            "bg4"
+          ]
+        },
+        {
+          "name": "refx",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        },
+        {
+          "name": "refy",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        }
+      ],
+      "notes": "Nuages. Clés relevées dans le loader ; forme exacte à confirmer."
+    },
+    {
+      "name": "<DioramaMist>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DioramaMist>on|off[,cle=valeur]",
+      "params": [
+        {
+          "name": "mode",
+          "src": "code",
+          "pos": 1,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "anchor",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "band",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "color",
+          "src": "code",
+          "kv": true,
+          "type": "RRGGBB"
+        },
+        {
+          "name": "count",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "coverage",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "direction",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "from",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "to",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "opacity",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "seed",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "size",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "softness",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "speed",
+          "src": "code",
+          "kv": true,
+          "type": "nombre"
+        },
+        {
+          "name": "ref",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "bg1",
+            "bg2",
+            "bg3",
+            "bg4"
+          ]
+        },
+        {
+          "name": "refx",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        },
+        {
+          "name": "refy",
+          "src": "code",
+          "kv": true,
+          "type": "expression RAM"
+        }
+      ],
+      "notes": "Brume. Clés relevées dans le loader ; forme exacte à confirmer."
+    },
+    {
+      "name": "<DayNight>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<DayNight>fichier.json[,cle=valeur]",
+      "params": [
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 1,
+          "type": "chemin .json",
+          "required": true
+        },
+        {
+          "name": "time",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "always",
+            "cond"
+          ]
+        },
+        {
+          "name": "start",
+          "src": "code",
+          "kv": true,
+          "type": "entier"
+        },
+        {
+          "name": "targets",
+          "src": "code",
+          "kv": true
+        }
+      ],
+      "notes": "Cycle jour / nuit (doc 55). Les clés de la ligne remplacent celles du JSON. Dans le JSON : steps, time, start, targets ; par étape : color, hold, fade, fogColor, fogOpacity, fogStart, fogEnd, until."
+    },
+    {
+      "name": "<watchMemoryAddress>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<watchMemoryAddress>nom,adresse[,taille][,signed]",
+      "params": [
+        {
+          "name": "nom",
+          "src": "code",
+          "pos": 1,
+          "type": "nom",
+          "required": true
+        },
+        {
+          "name": "adresse",
+          "src": "code",
+          "pos": 2,
+          "type": "hex",
+          "required": true
+        },
+        {
+          "name": "taille",
+          "src": "code",
+          "pos": 3,
+          "values": [
+            "1",
+            "2"
+          ]
+        },
+        {
+          "name": "signe",
+          "src": "code",
+          "pos": 4,
+          "values": [
+            "signed",
+            "unsigned"
+          ]
+        }
+      ],
+      "notes": "Valeur RAM nommée, lue une fois par image (doc 46)."
+    },
+    {
+      "name": "<Tile2Obj>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<Tile2Obj>modele.obj,tile=HASH|…[,palette=N|*][,grid=CxL][,height=][,elevation=][,anchor=bgN][,base=auto]",
+      "params": [
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 1,
+          "type": "chemin .obj / .gltf / .glb",
+          "required": true
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hash SNES"
+        },
+        {
+          "name": "group",
+          "src": "code",
+          "kv": true,
+          "type": "hashs SNES séparés par |"
+        },
+        {
+          "name": "palette",
+          "src": "code",
+          "kv": true,
+          "type": "N ou *"
+        },
+        {
+          "name": "grid",
+          "src": "code",
+          "kv": true,
+          "type": "CxL"
+        },
+        {
+          "name": "scale",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "height",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "elevation",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "rotation",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "castshadow",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "lit",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "anchor",
+          "src": "code",
+          "kv": true,
+          "type": "bgN"
+        },
+        {
+          "name": "base",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "facing",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "hide",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "id",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "anim",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "animspeed",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "animtime",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "blend",
+          "src": "code",
+          "kv": true
+        }
+      ],
+      "notes": "Objet 3D sur des tiles de fond, hashs SNES (doc 59 § 3.3 sexies). Même syntaxe que le NES (doc 53)."
+    },
+    {
+      "name": "<Sprite2Obj>",
+      "status": "implemented",
+      "block": false,
+      "conditions": true,
+      "syntax": "<Sprite2Obj>modele.obj,tile=HASH[,…]",
+      "params": [
+        {
+          "name": "fichier",
+          "src": "code",
+          "pos": 1,
+          "type": "chemin .obj / .gltf / .glb",
+          "required": true
+        },
+        {
+          "name": "tile",
+          "src": "code",
+          "kv": true,
+          "type": "hash SNES"
+        },
+        {
+          "name": "palette",
+          "src": "code",
+          "kv": true,
+          "type": "N ou *"
+        },
+        {
+          "name": "facing",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "hide",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "on",
+            "off"
+          ]
+        },
+        {
+          "name": "id",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "anim",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "animspeed",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "animtime",
+          "src": "code",
+          "kv": true
+        },
+        {
+          "name": "blend",
+          "src": "code",
+          "kv": true
+        }
+      ],
+      "notes": "Objet 3D sur des sprites (doc 59 § 3.3 sexies)."
+    },
+    {
+      "name": "<settexture>",
+      "status": "partial",
+      "block": false,
+      "conditions": true,
+      "syntax": "<setTexture>…,texture=…|path=…",
+      "params": [
+        {
+          "name": "texture",
+          "src": "code",
+          "kv": true,
+          "type": "chemin PNG"
+        },
+        {
+          "name": "path",
+          "src": "code",
+          "kv": true,
+          "type": "chemin PNG"
+        }
+      ],
+      "notes": "Texture nommée. Forme exacte à confirmer dans le loader."
+    },
+    {
+      "name": "<m7skybox>",
+      "status": "partial",
+      "block": false,
+      "conditions": true,
+      "syntax": "<m7skybox>…",
+      "params": [],
+      "notes": "Ciel Mode 7. Paramètres à confirmer dans le loader."
+    },
+    {
+      "name": "<m7world>",
+      "status": "partial",
+      "block": false,
+      "conditions": true,
+      "syntax": "<m7world>…",
+      "params": [],
+      "notes": "Monde Mode 7. Paramètres à confirmer dans le loader."
     }
   ],
   "conditionTypes": [

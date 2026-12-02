@@ -588,6 +588,13 @@ bool HdPackLoader::LoadPack()
 		LoadCustomPalette();
 		InitializeHdPack();
 
+		// Chaque regle <play_conditional_sfx> doit viser un <sfx> declare (le <sfx> peut venir apres la regle)
+		for(const PlayAdditionalSfxAction& action : _data->PlayAdditionalSfxActions) {
+			if(_data->SfxFilesById.find(action.SfxId) == _data->SfxFilesById.end()) {
+				logError("play_conditional_sfx : aucun <sfx> pour la piste " + std::to_string(action.SfxId) + " (la regle ne jouera pas)");
+			}
+		}
+
 		if(_errorCount > 0) {
 			if(_data->Version >= 109) {
 				MessageManager::DisplayMessage("HDPack", "Loaded with " + std::to_string(_errorCount) + " errors");
@@ -596,30 +603,6 @@ bool HdPackLoader::LoadPack()
 		}
 
 		
-		std::ofstream logfile("D:\\Documents\\Mesen2\\HdPacks\\LegendofZelda_MESEN_Patch\\ProcessPlayConditionalSfxTagLog.txt", std::ios_base::trunc);
-		
-		logfile << " _data->SfxFilesById.size(): " << _data->SfxFilesById.size() << std::endl;
-		int j =0 ;
-
-		for(auto& pair : _data->SfxFilesById) {
-			int id = pair.first;
-			const std::string& path = pair.second;
-			logfile << "          SFX ID: " << pair.first << " => " << pair.second << std::endl;
-		}
-
-		// log additionalSFX tags
-		logfile <<  std::endl;
-		logfile << "_data->PlayAdditionalSfxActions.size() : " << _data->PlayAdditionalSfxActions.size() << std::endl << std::endl;
-
-		int i = 0;
-		for(auto& action : _data->PlayAdditionalSfxActions) {
-				logfile << "          -- SFXtrackID : " << _data->PlayAdditionalSfxActions[i].SfxId << " condition : " << _data->PlayAdditionalSfxActions[i].Conditions[0]->ToString() << std::endl;
-				i++;
-		   	logfile.flush();
-			   
-		}
-		logfile.close();
-		// end logs
 
 		return true;
 	} catch(std::exception &ex) {
@@ -686,17 +669,67 @@ void HdPackLoader::ProcessPlayConditionalBgmTag(vector<string>& tokens, vector<H
 /*------------------------------------------------------------------------------------------------------------*/
 void HdPackLoader::ProcessPlayConditionalSfxTag(vector<string>& tokens, vector<HdPackCondition*>& conditions)
 {
-	checkConstraint(tokens.size() >= 2, "PlayAdditionalSfx tag should contain at least 2 parameters");	
+	checkConstraint(tokens.size() >= 2, "play_conditional_sfx : au moins 2 parametres (album,piste)");
 
 	int album = std::stoi(tokens[0]);
 	int track = std::stoi(tokens[1]);
 	int trackId = album * 256 + track;
 
 	PlayAdditionalSfxAction action = {};
-	action.Conditions = conditions;
 	action.SfxId = trackId;
+	action.Conditions = conditions;
 
-	_data->PlayAdditionalSfxActions.push_back(action);
+	// Parametres optionnels, sous la forme cle=valeur : multi, autostop, loop, gap, max
+	for(size_t i = 2; i < tokens.size(); i++) {
+		string option = StringUtilities::Trim(tokens[i]);
+		if(option.empty()) {
+			continue;
+		}
+		size_t equal = option.find('=');
+		if(equal == string::npos) {
+			logError("play_conditional_sfx : parametre sans valeur : " + option);
+			continue;
+		}
+		string key = StringUtilities::ToLower(StringUtilities::Trim(option.substr(0, equal)));
+		string value = StringUtilities::ToLower(StringUtilities::Trim(option.substr(equal + 1)));
+
+		if(key == "multi" || key == "autostop" || key == "loop") {
+			bool flag = false;
+			if(value == "y" || value == "1" || value == "true") {
+				flag = true;
+			} else if(value != "n" && value != "0" && value != "false") {
+				logError("play_conditional_sfx : valeur invalide pour " + key + " : " + value);
+				continue;
+			}
+			if(key == "multi") {
+				action.Multi = flag;
+			} else if(key == "autostop") {
+				action.AutoStop = flag;
+			} else {
+				action.Loop = flag;
+			}
+		} else if(key == "gap" || key == "max") {
+			int number = -1;
+			try {
+				number = std::stoi(value);
+			} catch(std::exception&) {
+				number = -1;
+			}
+			if(key == "gap" && number >= 0) {
+				action.Gap = number;
+			} else if(key == "max" && number >= 1) {
+				action.Max = number;
+			} else {
+				logError("play_conditional_sfx : valeur invalide pour " + key + " : " + value);
+			}
+		} else {
+			logError("play_conditional_sfx : parametre inconnu : " + key);
+		}
+	}
+
+	if(action.AutoStop && action.Multi) {
+		logError("play_conditional_sfx : autostop ignore quand multi=Y (piste " + std::to_string(trackId) + ")");
+	}
 
 	for(HdPackCondition* condition : conditions) {
 		switch(condition->GetConditionType()) {
@@ -705,14 +738,15 @@ void HdPackLoader::ProcessPlayConditionalSfxTag(vector<string>& tokens, vector<H
 			case HdPackConditionType::MemoryCheck:
 			case HdPackConditionType::MemoryCheckConstant:
 			case HdPackConditionType::FrameRange:
-				action.Conditions.push_back(condition);
 				break;
 
 			default:
-				logError("Invalid condition type for PlayAdditionalSfx: " + tokens[0]);
-				break;
+				logError("Invalid condition type for play_conditional_sfx : " + tokens[0]);
+				return; // regle ignoree
 		}
 	}
+
+	_data->PlayAdditionalSfxActions.push_back(action);
 }
 /*-----------------------------------------------------------------------------------------------------------*/
 

@@ -11,6 +11,13 @@
 #include "Gameboy/GbPpu.h"
 #include "Gameboy/HdPacks/GbHdDiorama.h"
 #include "Shared/MessageManager.h"
+#include "Shared/Emulator.h"
+#include "Shared/Video/VideoDecoder.h"
+#include "Shared/KeyManager.h"
+#include "Shared/EmuSettings.h"
+#include <chrono>
+#include <thread>
+#include "Shared/Audio/SoundMixer.h"
 #include "Utilities/FolderUtilities.h"
 #include "Utilities/PNGHelper.h"
 #include "Utilities/VirtualFile.h"
@@ -71,6 +78,9 @@ GbHdVideoFilter::GbHdVideoFilter(Emulator* emu, const GbHdPackData& pack) : GbDe
 {
 	_pack = pack;
 	_scale = pack.Scale;
+	for(size_t i = 0; i < _pack.Videos.size(); i++) {
+		_videoState.push_back(std::make_unique<GbVideoPlayback>());
+	}
 	if(_scale < 1 || _scale > 10) {
 		_scale = 4;
 	}
@@ -514,6 +524,16 @@ void GbHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 			}
 		}
 		_pack.BgmRequest->store(request, std::memory_order_relaxed);
+	}
+	// <play_conditional_sfx> : un bit par regle (ordre du fichier), lu par GbHdAudio
+	if(_pack.SfxCondMask) {
+		uint64_t sfxMask = 0;
+		for(size_t i = 0; i < _pack.ConditionalSfxs.size() && i < 64; i++) {
+			if(EvaluateTerms(_pack.ConditionalSfxs[i].Terms, 0, mem, 0, 0, false)) {
+				sfxMask |= (uint64_t)1 << i;
+			}
+		}
+		_pack.SfxCondMask->store(sfxMask, std::memory_order_relaxed);
 	}
 	// Diorama / <DayNight> (doc 56) : memoire de l'image pour les conditions, avance des cycles jour / nuit, defilement cumule
 	_dioMem = mem;
@@ -1009,6 +1029,35 @@ void GbHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 		RenderSpriteLights(out, sprites, mem);
 	}
 
+	// Z par pixel SD : niveau de ce qui est affiche (tiles, sprites, <background>). Partage par <2DOverlay> et <video>.
+	auto buildZmap = [&](std::vector<uint8_t>& zmap) {
+		zmap.assign(GbConstants::PixelCount, 0);
+		const int sprZ = std::clamp(_pack.SpriteZ, 0, 255);
+		const int tileLow = std::clamp(tileLowZ, 0, 255);
+		const int tileHigh = std::clamp(tileHighZ, 0, 255);
+		const uint32_t half = _scale / 2;
+		for(uint32_t i = 0; i < GbConstants::PixelCount; i++) {
+			int z = 0;
+			if(info) {
+				const GbHdPixelInfo& q = info[i];
+				if(q.Layer == 2) {
+					z = sprZ;
+				} else if(q.Layer == 1 && q.BgColor != 0) {
+					z = q.BgPriority ? tileHigh : tileLow;
+				}
+			}
+			const uint32_t hx = (i % GbConstants::ScreenWidth) * _scale + half;
+			const uint32_t hy = (i / GbConstants::ScreenWidth) * _scale + half;
+			for(const BgLayer& l : layers) {
+				uint32_t bpx = 0;
+				if(l.Bg->Z > z && SampleBackgroundPixel(l.Image, *l.Bg, l.OffX, l.OffY, hx, hy, bpx) && (bpx >> 24) != 0) {
+					z = l.Bg->Z;
+				}
+			}
+			zmap[i] = (uint8_t)std::clamp(z, 0, 255);
+		}
+	};
+
 	// <2DOverlay> : simulation, puis particules (Z par pixel SD), calques plein ecran, distorsion
 	if(!_pack.Overlays.empty()) {
 		SimulateOverlays(frameData ? (int32_t)frameData->ScrollX : 0, frameData ? (int32_t)frameData->ScrollY : 0, mem);
@@ -1022,35 +1071,17 @@ void GbHdVideoFilter::ApplyFilter(uint16_t* ppuOutputBuffer)
 		if(anyParticles) {
 			// Niveau de ce qui est affiche sur chaque pixel SD : fond 0, tile 10 ou 30, sprite spriteZ,
 			// puis le Z de chaque <background> qui couvre ce pixel (echantillon au centre du pixel SD)
-			std::vector<uint8_t> zmap(GbConstants::PixelCount, 0);
-			const int sprZ = std::clamp(_pack.SpriteZ, 0, 255);
-			const int tileLow = std::clamp(tileLowZ, 0, 255);
-			const int tileHigh = std::clamp(tileHighZ, 0, 255);
-			const uint32_t half = _scale / 2;
-			for(uint32_t i = 0; i < GbConstants::PixelCount; i++) {
-				int z = 0;
-				if(info) {
-					const GbHdPixelInfo& q = info[i];
-					if(q.Layer == 2) {
-						z = sprZ;
-					} else if(q.Layer == 1 && q.BgColor != 0) {
-						z = q.BgPriority ? tileHigh : tileLow;
-					}
-				}
-				const uint32_t hx = (i % GbConstants::ScreenWidth) * _scale + half;
-				const uint32_t hy = (i / GbConstants::ScreenWidth) * _scale + half;
-				for(const BgLayer& l : layers) {
-					uint32_t bpx = 0;
-					if(l.Bg->Z > z && SampleBackgroundPixel(l.Image, *l.Bg, l.OffX, l.OffY, hx, hy, bpx) && (bpx >> 24) != 0) {
-						z = l.Bg->Z;
-					}
-				}
-				zmap[i] = (uint8_t)std::clamp(z, 0, 255);
-			}
+			std::vector<uint8_t> zmap;
+			buildZmap(zmap);
 			RenderOverlayParticles(out, zmap);
 		}
 		RenderOverlayLayers(out);
 		RenderOverlayDistortions(out);
+	}
+
+	// <video> (doc 64) : apres les <2DOverlay>, par-dessus l'image (z par pixel SD, comme NES)
+	if(frameData && !_pack.Videos.empty()) {
+		ProcessVideos(out, mem, buildZmap);
 	}
 
 	for(const BandCounts& cnt : counts) {
@@ -1724,4 +1755,231 @@ void GbHdVideoFilter::RenderSpriteLights(uint32_t* out, const std::vector<GbHdSp
 			}
 		}
 	});
+}
+
+// ---------------------------------------------------------------------------
+// <video> Game Boy (doc 64) : lecture MPEG-1 (pl_mpeg), comme NES / SNES. Options : voir GbHdPackLoader.cpp.
+// ---------------------------------------------------------------------------
+// Boutons Game Boy enfonces (1 = A, 2 = B, 4 = Start), lus directement au clavier / a la manette :
+// pendant la pause, le thread d'emulation ne lit plus les entrees (l'etat est rafraichi par ShortcutKeyHandler).
+static uint8_t ReadGbSkipButtons(Emulator* emu)
+{
+	uint8_t mask = 0;
+	for(KeyMapping& k : emu->GetSettings()->GetGameboyConfig().Controller.Keys.GetKeyMappingArray()) {
+		if(KeyManager::IsKeyPressed(k.A) || KeyManager::IsKeyPressed(k.TurboA)) mask |= 1;
+		if(KeyManager::IsKeyPressed(k.B) || KeyManager::IsKeyPressed(k.TurboB)) mask |= 2;
+		if(KeyManager::IsKeyPressed(k.Start)) mask |= 4;
+	}
+	return mask;
+}
+
+void GbHdVideoFilter::ProcessVideos(uint32_t* out, const std::vector<uint8_t>* mem, const std::function<void(std::vector<uint8_t>&)>& buildZmap)
+{
+	const uint32_t hdWidth = GbConstants::ScreenWidth * _scale;
+	const uint32_t hdHeight = GbConstants::ScreenHeight * _scale;
+	std::vector<uint8_t> zmap;
+	bool zmapBuilt = false;
+	// Fin de la pause demandee par cette video (si elle l'avait demandee)
+	auto release = [&](GbVideoPlayback& s) {
+		if(s.PausedEmu) {
+			s.PausedEmu = false;
+			_pauseDriver.Release();
+		}
+	};
+
+	for(size_t vi = 0; vi < _pack.Videos.size() && vi < _videoState.size(); vi++) {
+		const GbHdVideo& cfg = _pack.Videos[vi];
+		GbVideoPlayback& st = *_videoState[vi];
+		const bool condOk = EvaluateTerms(cfg.Terms, 0, mem, 0, 0, false);
+		if(!condOk && st.HasPlayed && !cfg.PlayOnlyOnce) {
+			// once = N : la video pourra etre rejouee quand la condition redeviendra vraie
+			st.HasPlayed = false;
+		}
+		if(st.HasPlayed || !condOk) {
+			release(st);
+			continue;
+		}
+
+		if(!st.Player) {
+			// Memoire si precharge, sinon depuis le disque
+			if(cfg.FileData && !cfg.FileData->empty()) {
+				st.Player = plm_create_with_memory(cfg.FileData->data(), cfg.FileData->size(), 0);
+			} else {
+				st.Player = plm_create_with_filename(cfg.Path.c_str());
+			}
+			if(st.Player == nullptr) {
+				st.HasPlayed = true;
+				continue;
+			}
+			st.Width = plm_get_width(st.Player);
+			st.Height = plm_get_height(st.Player);
+			if(st.Width <= 0 || st.Height <= 0) {
+				plm_destroy(st.Player);
+				st.Player = nullptr;
+				st.HasPlayed = true;
+				continue;
+			}
+			st.TimeAccumulator = 0.0;
+			st.SkipArmed = false;
+			st.HasTick = false;
+			st.Pixels.assign((size_t)st.Width * st.Height * 4, 0);
+			plm_set_audio_enabled(st.Player, !cfg.MuteAudio);
+			plm_set_audio_decode_callback(st.Player, [](plm_t* mpeg, plm_samples_t* samples, void* user) {
+				SoundMixer* audioMixer = static_cast<SoundMixer*>(user);
+				if(audioMixer == nullptr) return;
+				int totalValues = samples->count * 2;
+				std::vector<int16_t> intSamples(totalValues);
+				for(int i = 0; i < totalValues; i++) {
+					float f = std::clamp(samples->interleaved[i], -1.0f, 1.0f);
+					intSamples[i] = static_cast<int16_t>(f * 32767.0f);
+				}
+				audioMixer->PlayAudioBuffer(intSamples.data(), (uint32_t)samples->count, (uint32_t)plm_get_samplerate(mpeg));
+			}, _emu->GetSoundMixer());
+		}
+
+		// mode = pause : l'emulation est figee pendant la video (seulement si elle tournait)
+		if(cfg.PauseEmu && !st.PausedEmu && !_emu->IsPaused()) {
+			st.PausedEmu = true;
+			_pauseDriver.Start(_emu);
+		}
+
+		// skip : A, B ou Start (touches de la manette Game Boy). Il faut d'abord relacher les boutons de saut,
+		// pour qu'un bouton encore enfonce au demarrage (Start pour lancer la partie) ne coupe pas la video tout de suite.
+		if(cfg.SkipMask != 0) {
+			const uint8_t pressed = ReadGbSkipButtons(_emu) & cfg.SkipMask;
+			if(!st.SkipArmed) {
+				st.SkipArmed = pressed == 0;
+			} else if(pressed != 0) {
+				st.HasPlayed = true;
+				release(st);
+				plm_destroy(st.Player);
+				st.Player = nullptr;
+				st.Pixels.clear();
+				continue;
+			}
+		}
+
+		// Une mise a jour par image de la Game Boy (~60 Hz), decodage a la cadence de la video
+		double fps = plm_get_framerate(st.Player);
+		if(fps <= 0.0) fps = 30.0;
+		const double frameTime = 1.0 / fps;
+		// Emulation en marche : 1/60 s par image (synchro avec le jeu). En pause (mode = pause) : temps reel ecoule,
+		// car le rafraichissement pendant la pause n'a pas une cadence fiable (resolution du timer Windows)
+		const auto now = std::chrono::steady_clock::now();
+		double step = 1.0 / 60.0;
+		if(st.PausedEmu && st.HasTick) {
+			step = std::chrono::duration<double>(now - st.LastTick).count();
+			step = std::clamp(step, 0.0, 0.25);
+		}
+		st.LastTick = now;
+		st.HasTick = true;
+		st.TimeAccumulator += step;
+		plm_frame_t* frame = nullptr;
+		bool decoded = false;
+		while(st.TimeAccumulator >= frameTime) {
+			frame = plm_decode_video(st.Player);
+			st.TimeAccumulator -= frameTime;
+			decoded = true;
+		}
+		if(decoded && frame != nullptr) {
+			plm_frame_to_bgra(frame, st.Pixels.data(), st.Width * 4);
+		}
+		if(plm_has_ended(st.Player)) {
+			if(cfg.LoopTargetFrame != 0) {
+				if(cfg.LoopTargetFrame > 0) {
+					plm_seek(st.Player, (double)cfg.LoopTargetFrame / fps, 0);
+				} else {
+					plm_rewind(st.Player);
+				}
+				frame = plm_decode_video(st.Player);
+				if(frame != nullptr) {
+					plm_frame_to_bgra(frame, st.Pixels.data(), st.Width * 4);
+				}
+			} else {
+				st.HasPlayed = true;
+				release(st);
+				plm_destroy(st.Player);
+				st.Player = nullptr;
+				st.Pixels.clear();
+				continue;
+			}
+		}
+		if(st.Pixels.empty()) {
+			continue;
+		}
+
+		if(!zmapBuilt) {
+			buildZmap(zmap);
+			zmapBuilt = true;
+		}
+
+		const uint32_t* pixels = reinterpret_cast<const uint32_t*>(st.Pixels.data());
+		const uint32_t vw = (uint32_t)st.Width;
+		const uint32_t vh = (uint32_t)st.Height;
+		// Pixel HD (sx, sy) : test de Z sur le pixel SD correspondant, puis Z ecrit (comme le z-buffer NES)
+		auto plot = [&](uint32_t sx, uint32_t sy, uint32_t pixel) {
+			if(cfg.AlphaEnable && (pixel & 0x00FFFFFF) == 0) return;
+			const size_t sd = (size_t)(sy / _scale) * GbConstants::ScreenWidth + (sx / _scale);
+			if(cfg.Z >= zmap[sd]) {
+				out[(size_t)sy * hdWidth + sx] = pixel | 0xFF000000u;
+				zmap[sd] = (uint8_t)cfg.Z;
+			}
+		};
+		if(cfg.Stretch) {
+			for(uint32_t sy = 0; sy < hdHeight; sy++) {
+				const uint32_t vy = (uint32_t)((uint64_t)sy * vh / hdHeight);
+				const uint32_t* row = pixels + (size_t)vy * vw;
+				for(uint32_t sx = 0; sx < hdWidth; sx++) {
+					const uint32_t vx = (uint32_t)((uint64_t)sx * vw / hdWidth);
+					plot(sx, sy, row[vx]);
+				}
+			}
+		} else {
+			const int maxW = std::min((int)vw, (int)hdWidth - cfg.X);
+			const int maxH = std::min((int)vh, (int)hdHeight - cfg.Y);
+			for(int y = 0; y < maxH; y++) {
+				for(int x = 0; x < maxW; x++) {
+					const int sx = cfg.X + x;
+					const int sy = cfg.Y + y;
+					if(sx < 0 || sy < 0) continue;
+					plot((uint32_t)sx, (uint32_t)sy, pixels[(size_t)y * vw + x]);
+				}
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// [fork GB] <video> mode=pause : pilote de la pause (doc 64)
+// ---------------------------------------------------------------------------
+void GbVideoPauseDriver::Start(Emulator* emu)
+{
+	if(Holding || emu == nullptr) {
+		return;
+	}
+	Emu = emu;
+	Holding = true;
+	Emu->Pause();
+	Run = true;
+	Thread = std::thread([this]() {
+		while(Run.load()) {
+			VideoDecoder* decoder = Emu->GetVideoDecoder();
+			if(decoder) {
+				decoder->RequestRedecode();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(8)); // ~60 Hz meme avec un timer Windows a 15,6 ms
+		}
+	});
+}
+
+void GbVideoPauseDriver::Release()
+{
+	Run = false;
+	if(Thread.joinable() && Thread.get_id() != std::this_thread::get_id()) {
+		Thread.join();
+	}
+	if(Holding) {
+		Holding = false;
+		Emu->Resume();
+	}
 }

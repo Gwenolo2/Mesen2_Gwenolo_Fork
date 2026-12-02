@@ -754,12 +754,66 @@
     },
     {
       "name": "<play_conditional_sfx>",
-      "status": "partial",
+      "status": "implemented",
       "block": false,
       "conditions": true,
-      "syntax": "[cond]<play_conditional_sfx>...",
-      "params": [],
-      "notes": "Reconnue par le loader ; syntaxe dans la source (claude/19 § 6)."
+      "syntax": "[cond]<play_conditional_sfx>album,piste[,multi=Y|N][,autostop=Y|N][,loop=Y|N][,gap=N][,max=N]",
+      "params": [
+        {
+          "name": "album",
+          "src": "code",
+          "pos": 1,
+          "type": "0 à 255",
+          "required": true
+        },
+        {
+          "name": "piste",
+          "src": "code",
+          "pos": 2,
+          "type": "0 à 255",
+          "required": true
+        },
+        {
+          "name": "multi",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "autostop",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "loop",
+          "src": "code",
+          "kv": true,
+          "values": [
+            "Y",
+            "N"
+          ]
+        },
+        {
+          "name": "gap",
+          "src": "code",
+          "kv": true,
+          "type": "entier, images"
+        },
+        {
+          "name": "max",
+          "src": "code",
+          "kv": true,
+          "type": "entier, au moins 1"
+        }
+      ],
+      "notes": "Effet OGG conditionnel (doc 63). multi=Y (défaut) : un déclenchement par front montant, jusqu'à max ; multi=N : pas de nouvelle instance tant que la précédente joue. autostop=Y : arrêt à la chute (ignoré si multi=Y). loop=Y : boucle tant que la condition est vraie. gap : images fausses tolérées (défaut 0). max : instances par règle (défaut 3)."
     },
     {
       "name": "<disable_8bits_Sound>",

@@ -7,8 +7,14 @@ class OggReader;
 class OggMixer : public IAudioProvider
 {
 private:
+	struct SfxInstance
+	{
+		shared_ptr<OggReader> Reader;
+		int Tag; // 0 = son joue par le jeu (registre $4106) ; > 0 = regle <play_conditional_sfx>
+	};
+
 	shared_ptr<OggReader> _bgm;
-	vector<shared_ptr<OggReader>> _sfx;
+	vector<SfxInstance> _sfx;
 
 	uint32_t _sampleRate = 0;
 	uint8_t _bgmVolume = 0;
@@ -26,6 +32,14 @@ public:
 	bool Play(string filename, bool isSfx, uint32_t startOffset, uint32_t loopPosition);
 	// Lecture depuis un fichier OGG deja en memoire (precharge par HdPackData::LoadAsync)
 	bool Play(shared_ptr<vector<uint8_t>> audioData, bool isSfx, uint32_t startOffset, uint32_t loopPosition);
+
+	// Effets lies a une regle <play_conditional_sfx> : chaque instance porte le numero de sa regle
+	bool PlaySfxTagged(string filename, int tag, bool loop);
+	bool PlaySfxTagged(shared_ptr<vector<uint8_t>> audioData, int tag, bool loop);
+	int CountSfxTagged(int tag);
+	void StopSfxTagged(int tag);
+	void SetSfxTaggedLoop(int tag, bool loop);
+
 	void SetPlaybackOptions(uint8_t options);
 	void SetPausedFlag(bool paused);
 	void StopBgm();

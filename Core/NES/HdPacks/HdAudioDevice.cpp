@@ -64,6 +64,7 @@ void HdAudioDevice::Serialize(Serializer& s)
 		_oggMixer->SetBgmVolume(_bgmVolume);
 		_oggMixer->SetSfxVolume(_sfxVolume);
 		_oggMixer->SetPlaybackOptions(_playbackOptions);
+		ResetSfxRules();
 	}
 }
 
@@ -299,14 +300,8 @@ int HdAudioDevice::SfxId_For_First_AdditionalSfx_Conds_Met(HdPackData* _hdData)
 		}
 		if(allCondMet) {
 
-			auto resultSfx = _hdData->SfxFilesById.find(action.SfxId);
 
-			string logfilepath = "D:\\Documents\\Mesen2\\HdPacks\\LegendofZelda_MESEN_Patch\\SfxId_For_First_AdditionalSfx_Conds_Met.log";
-			std::ofstream logfile(logfilepath, std::ios_base::app);
 
-			logfile << "[FRAME:" << _emu->GetFrameCount() << "]" << "ALL COND MET : SfxId_For_First_AdditionalSfx_Conds_Met : " << action.SfxId << " - filename :" << resultSfx->second << std::endl;
-			logfile.flush();
-			logfile.close();
 			
 			return action.SfxId;
 			break;
@@ -330,36 +325,78 @@ void HdAudioDevice::LogSfxFilesById(string logfilepath, HdPackData* _hdData)
 	logfile.close();
 }
 
-int HdAudioDevice::PlayAdditionalSfx_IfNeeded()
+void HdAudioDevice::ResetSfxRules()
 {
-	if(!_oggMixer->IsSfxPlaying()) {
+	for(size_t i = 0; i < _sfxRuleStates.size(); i++) {
+		_oggMixer->StopSfxTagged((int)i + 1);
+	}
+	_sfxRuleStates.clear();
+}
 
-		Log_SfxId_For_First_AdditionalSfx_Conds_Met("D:\\Documents\\Mesen2\\HdPacks\\LegendofZelda_MESEN_Patch\\PlayAdditionalSfx_IfNeeded.log", _hdData);
-	
+bool HdAudioDevice::AllConditionsMet(const vector<HdPackCondition*>& conditions)
+{
+	for(HdPackCondition* condition : conditions) {
+		if(!condition->CheckCondition(0, 0, nullptr)) {
+			return false;
+		}
+	}
+	return true;
+}
 
-		int _trackError = -1;
-		int additionalSfxId_to_Play = SfxId_For_First_AdditionalSfx_Conds_Met(_hdData);
+bool HdAudioDevice::StartSfxRuleInstance(const PlayAdditionalSfxAction& action, int tag)
+{
+	auto result = _hdData->SfxFilesById.find(action.SfxId);
+	if(result == _hdData->SfxFilesById.end()) {
+		return false;
+	}
+	shared_ptr<vector<uint8_t>> preloaded = _hdData->GetPreloadedAudio(result->second);
+	if(preloaded) {
+		return _oggMixer->PlaySfxTagged(preloaded, tag, action.Loop);
+	}
+	return _oggMixer->PlaySfxTagged(result->second, tag, action.Loop);
+}
 
-		if(additionalSfxId_to_Play == -1) {
-			_oggMixer->StopSfx();
-			_currentAdditionalSfx = -1;
+// Appelee une fois par image. Chaque regle <play_conditional_sfx> a son numero de tag (index + 1) :
+// ses instances sont ainsi arretees ou bouclees sans toucher aux sons du jeu (tag 0) ni aux autres regles.
+void HdAudioDevice::PlayAdditionalSfx_IfNeeded()
+{
+	const vector<PlayAdditionalSfxAction>& actions = _hdData->PlayAdditionalSfxActions;
+	if(_sfxRuleStates.size() != actions.size()) {
+		_sfxRuleStates.assign(actions.size(), SfxRuleState());
+	}
 
-		} else {
-			if (! _oggMixer->IsSfxPlaying() )
-			{
-				_trackError = PlaySfx(additionalSfxId_to_Play);
-				_currentAdditionalSfx = additionalSfxId_to_Play;
+	for(size_t i = 0; i < actions.size(); i++) {
+		const PlayAdditionalSfxAction& action = actions[i];
+		SfxRuleState& state = _sfxRuleStates[i];
+		int tag = (int)i + 1;
+
+		if(AllConditionsMet(action.Conditions)) {
+			state.FalseFrames = 0;
+			if(!state.Active) {
+				// front montant : nouvelle instance si la regle le permet
+				state.Active = true;
+				int alive = _oggMixer->CountSfxTagged(tag);
+				bool canStart = action.Multi ? (alive < action.Max) : (alive == 0);
+				if(canStart) {
+					StartSfxRuleInstance(action, tag);
+				}
+			}
+			// boucle tant que la condition est vraie
+			_oggMixer->SetSfxTaggedLoop(tag, action.Loop);
+		} else if(state.Active) {
+			state.FalseFrames++;
+			if(state.FalseFrames > action.Gap) {
+				// condition tombee : arret immediat (autostop) ou fin de cycle puis lecture jusqu'a la fin
+				state.Active = false;
+				state.FalseFrames = 0;
+				if(action.AutoStop && !action.Multi) {
+					_oggMixer->StopSfxTagged(tag);
+				} else {
+					_oggMixer->SetSfxTaggedLoop(tag, false);
+				}
 			}
 		}
-		return _trackError;
-
 	}
-	else {
-		_currentAdditionalSfx = -1;
-		return _trackError;
-
-	}
-	
 }
 
 /*-----------------------------------------------------*/
@@ -448,8 +485,6 @@ void HdAudioDevice::WriteRam(uint16_t addr, uint8_t value)
 {
 	int regNumber = addr > 0x4100 ? (addr & 0xF) : ((addr & 0xF0) >> 4);
 	
-	std::ofstream logfile("D:\\Documents\\Mesen2\\HdPacks\\Zelda2__test_audio\\HdAudioDeviceWriteRamLog.txt", std::ios_base::app);
-	logfile << "[Frame " << _emu->GetFrameCount() << "] AudioDevice::WriteRam  : value=" << std::hex << addr << " - " << std::endl;
 
 	uint32_t actualFrame = _emu->GetFrameCount();
 	int additionalBgmId_to_Play = Init_data_For_First_AdditionalBgm_Conds_Met(_hdData);
@@ -457,15 +492,11 @@ void HdAudioDevice::WriteRam(uint16_t addr, uint8_t value)
 	switch(regNumber) {
 		case 0: _playbackOptions = value; _oggMixer->SetPlaybackOptions(_playbackOptions);
 
-			logfile << " case 0 : value=" << std::hex << (int)value << " (current= " << std::hex << (int)_currentBgmTrack << ")" << std::endl;
-			logfile.flush();
-			logfile.close();
 			break;
 
 		case 1: ProcessControlFlags(value); break;
 		case 2:
 			_bgmVolume = value; _oggMixer->SetBgmVolume(value);
-			logfile << "[                AudioDevice::WriteRam  : CASE 2 value=" << (int)value << " - " << std::endl;
 			break;
 		case 3: _sfxVolume = value; _oggMixer->SetSfxVolume(value); break;
 		case 4: _album = value; break;
@@ -476,10 +507,7 @@ void HdAudioDevice::WriteRam(uint16_t addr, uint8_t value)
 			//_trackError = PlayBgmTrack(_album * 256 + value, 0); break;
 
 
-			logfile << " CASE 5  - ";
 
-			logfile << "         _currentStdBgmTrack before setting it in Case 5: " << (int)_currentAdditionalBgmTrack << std::endl;
-			logfile.flush();
 
 			_currentStdBgmTrack = _album * 256 + value;
 
@@ -559,11 +587,6 @@ void HdAudioDevice::WriteRam(uint16_t addr, uint8_t value)
 			}
 			*/
 	
-			logfile << "    _currentAdditionalBgmTrack end of Case 5 :" << (int)_currentAdditionalBgmTrack << std::endl;
-			logfile << "    _currentStdBgmTrack end of Case 5 :" << (int)_currentStdBgmTrack << std::endl;
-			logfile << "    _currentBgmTrack end Of Case 5   :" << (int)_currentBgmTrack << std::endl  << std::endl;
-			logfile.flush();
-			logfile.close();
 			break;
 					
 					
